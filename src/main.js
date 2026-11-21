@@ -18,6 +18,7 @@ import {
   CommentsAdapter
 } from './providers/index.js';
 import { renderScriptsView, handleScriptsAction, wireScriptsInputs } from './views/scripts.js';
+import { renderStudioView, handleStudioAction, wireStudioInputs } from './views/studio.js';
 import {
   Card,
   ScoreMeter,
@@ -6850,6 +6851,8 @@ function renderStage() {
     stage.innerHTML = renderCommentsView();
   } else if (activeRoute === 'scripts') {
     stage.innerHTML = renderScriptsView();
+  } else if (activeRoute === 'studio') {
+    stage.innerHTML = renderStudioView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7807,6 +7810,8 @@ async function handleActionClick(btn) {
     loadKeywordsData(payload || 'claude code git worktree');
   } else if (act.startsWith('scripts-')) {
     await handleScriptsAction(act, payload, getStep10Context());
+  } else if (act.startsWith('studio-')) {
+    await handleStudioAction(act, payload, getStep10Context());
   }
 }
 
@@ -8177,6 +8182,7 @@ function wireStageActions(container) {
   }
 
   wireScriptsInputs(container);
+  wireStudioInputs(container, renderStage);
   wireSeoDelegatedButtons(container);
 }
 
