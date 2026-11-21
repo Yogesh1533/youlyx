@@ -29,6 +29,7 @@ import {
   wireSocialOutliersInputs
 } from './views/social-outliers.js';
 import { renderSchedulerView, handleSchedulerAction, wireSchedulerInputs } from './views/scheduler.js';
+import { renderBookmarksView, handleBookmarksAction, wireBookmarksInputs } from './views/bookmarks.js';
 import {
   Card,
   ScoreMeter,
@@ -6873,6 +6874,8 @@ function renderStage() {
     stage.innerHTML = renderSocialOutliersView();
   } else if (activeRoute === 'scheduler') {
     stage.innerHTML = renderSchedulerView(getStep10Context());
+  } else if (activeRoute === 'bookmarks') {
+    stage.innerHTML = renderBookmarksView(getStep10Context());
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7842,6 +7845,8 @@ async function handleActionClick(btn) {
     await handleSocialOutliersAction(act, payload, getStep10Context());
   } else if (act.startsWith('scheduler-')) {
     await handleSchedulerAction(act, payload, getStep10Context());
+  } else if (act.startsWith('bookmarks-')) {
+    await handleBookmarksAction(act, payload, getStep10Context());
   }
 }
 
@@ -8232,6 +8237,7 @@ function wireStageActions(container) {
   wireTranscriptsInputs(container, renderStage);
   wireSocialOutliersInputs(container, renderStage);
   wireSchedulerInputs(container);
+  wireBookmarksInputs(container, renderStage);
   wireSeoDelegatedButtons(container);
 }
 
