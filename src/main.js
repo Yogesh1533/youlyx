@@ -23,6 +23,12 @@ import { renderAbTestsView, handleAbTestsAction, wireAbTestsInputs } from './vie
 import { renderChaptersView, handleChaptersAction, wireChaptersInputs } from './views/chapters.js';
 import { renderTranscriptsView, handleTranscriptsAction, wireTranscriptsInputs } from './views/transcripts.js';
 import {
+  socialOutliersState,
+  renderSocialOutliersView,
+  handleSocialOutliersAction,
+  wireSocialOutliersInputs
+} from './views/social-outliers.js';
+import {
   Card,
   ScoreMeter,
   ActionItem,
@@ -6862,6 +6868,8 @@ function renderStage() {
     stage.innerHTML = renderChaptersView();
   } else if (activeRoute === 'transcripts') {
     stage.innerHTML = renderTranscriptsView();
+  } else if (activeRoute === 'social-outliers') {
+    stage.innerHTML = renderSocialOutliersView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7827,8 +7835,12 @@ async function handleActionClick(btn) {
     await handleChaptersAction(act, payload, getStep10Context());
   } else if (act.startsWith('transcripts-')) {
     await handleTranscriptsAction(act, payload, getStep10Context());
+  } else if (act.startsWith('social-')) {
+    await handleSocialOutliersAction(act, payload, getStep10Context());
   }
 }
+
+let pendingSchedulerCaption = '';
 
 function getStep10Context() {
   return {
@@ -7853,9 +7865,21 @@ function getStep10Context() {
       videoSeoState.selectedVideoId = videoId || 'vid-mcp-guide';
       navigateTo('video-seo');
     },
+    openSchedulerDraft(caption) {
+      if (caption) pendingSchedulerCaption = caption;
+      navigateTo('scheduler');
+      showToast('Hook loaded into Cross-post Scheduler.');
+    },
+    consumeSchedulerDraft() {
+      const cap = pendingSchedulerCaption;
+      pendingSchedulerCaption = '';
+      return cap;
+    },
     keywordsSavedTerms: keywordsState.savedTerms,
     savedVideoIds,
     ideasSavedIds: ideasState.savedIds,
+    socialSavedIds: socialOutliersState.savedIds,
+    socialItems: socialOutliersState.items,
     outliersList: outliersState.items,
     trendingList: trendingState.items,
     ideasList: ideasState.items
@@ -8201,6 +8225,7 @@ function wireStageActions(container) {
   wireAbTestsInputs(container);
   wireChaptersInputs(container, renderStage);
   wireTranscriptsInputs(container, renderStage);
+  wireSocialOutliersInputs(container, renderStage);
   wireSeoDelegatedButtons(container);
 }
 
