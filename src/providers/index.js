@@ -3914,15 +3914,15 @@ export const CommentsAdapter = {
     const variants = {
       direct: [
         `${handle} Starter config and exact commands are pinned in the description — test step 2 with absolute paths and let me know.`,
-        `${handle} Appreciate the detail — queuing that up for Thursday’s follow-up with full repo links.`
+        `${handle} Appreciate the detail — queuing that up for a follow-up build with full repo links.`
       ],
       friendly: [
         `Great point ${handle}! Thanks for watching and building along — grab the linked config below and tell me how it runs.`,
-        `Appreciate you ${handle}! Adding that exact setup to next week’s walkthrough.`
+        `Appreciate you ${handle}! Adding that exact setup to the upcoming walkthrough.`
       ],
       concise: [
         `${handle} Full config is pinned in the description — let me know if that clears it up!`,
-        `Noted ${handle} — adding this to next week’s build list.`
+        `Noted ${handle} — adding this to the upcoming build list.`
       ]
     };
     const pool = variants[v] || variants.direct;
@@ -3992,7 +3992,7 @@ export const CommentsAdapter = {
     return {
       mode: 'Demo Mode',
       channel: '@creatorlab',
-      replyVelocityLift: '+19% VPH',
+      replyVelocityLift: '+19%',
       avgResponseTime: '42m avg',
       videos: [
         { id: 'vid-mcp-guide', title: 'MCP Server Architecture in 10 Minutes' },

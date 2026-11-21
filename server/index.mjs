@@ -2052,31 +2052,31 @@ function buildDemoCommentReply(prompt, context = {}) {
   } else if (/audio|fast|intro|slow|skip|chapter|pacing|music/.test(text) || context.sentiment === 'critical') {
     bank = {
       direct: [
-        `${handle} Fair feedback — I added timestamped chapters in the description and I'm tightening the first 60s on Thursday's video.`,
-        `${handle} Noted on pacing. Next upload jumps straight into the live terminal build in the first 15 seconds.`
+        `${handle} Fair feedback — I added timestamped chapters in the description and I am tightening the first 60s in the next video.`,
+        `${handle} Noted on pacing. The next upload jumps straight into the live terminal build in the first 15 seconds.`
       ],
       friendly: [
         `Thanks for the honest feedback ${handle}! Adding clearer chapters right away and tightening the intro on the next build.`,
-        `Really appreciate you calling that out ${handle} — we're trimming setup talk on Thursday's upload.`
+        `Really appreciate you calling that out ${handle} — we are trimming setup talk in the next upload.`
       ],
       concise: [
-        `Fair point — tightening the intro pacing starting with Thursday's upload.`,
-        `Noted! Added jump chapters below and trimming setup time next video.`
+        `Fair point — tightening the intro pacing starting with the next upload.`,
+        `Noted! Added jump chapters below and trimming setup time in the next video.`
       ]
     };
   } else {
     bank = {
       direct: [
         `${handle} Good question — starter repo and full config are linked at the top of the description. Let me know which step breaks.`,
-        `${handle} Adding that comparison to the Q4 roadmap — testing real repo latency and failure recovery side-by-side.`
+        `${handle} Adding that comparison to the upcoming roadmap — testing real repo latency and failure recovery side-by-side.`
       ],
       friendly: [
-        `Thanks for watching ${handle}! Grab the starter repo in the description and tell me what you're building with it.`,
-        `Love this idea ${handle} — adding it to next week's testing queue!`
+        `Thanks for watching ${handle}! Grab the starter repo in the description and tell me what you are building with it.`,
+        `Love this idea ${handle} — adding it to the upcoming testing queue!`
       ],
       concise: [
         `Starter repo is linked in the top description — appreciate you watching!`,
-        `Added to the build queue — stay tuned for next Thursday's breakdown.`
+        `Added to the build queue — stay tuned for the follow-up breakdown.`
       ]
     };
   }
@@ -2158,9 +2158,9 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
       answered: false,
       creatorReply: null,
       defaultDrafts: {
-        direct: '@marcus_ship Fair feedback — bumping terminal font to 20pt and slowing down the schema walkthrough in Thursday’s Part 2.',
-        friendly: 'Really appreciate the honest note @marcus_ship! Increasing terminal zoom for mobile and pacing out the setup better next upload.',
-        concise: 'Fair point — bumping terminal font size and slowing down setup pacing next video.'
+        direct: '@marcus_ship Fair feedback — bumping terminal font to 20pt and slowing down the schema walkthrough in Part 2.',
+        friendly: 'Really appreciate the honest note @marcus_ship! Increasing terminal zoom for mobile and pacing out the setup better in the next upload.',
+        concise: 'Fair point — bumping terminal font size and slowing down setup pacing in the next video.'
       }
     },
     {
@@ -2183,9 +2183,9 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
       answered: false,
       creatorReply: null,
       defaultDrafts: {
-        direct: '@linus_stack Filming that exact parallel worktree + scoped-lock pattern next week — aiming for Tuesday 2 PM EST.',
-        friendly: 'Love that request @linus_stack! Putting parallel git worktrees + subagent locks on next week’s build schedule.',
-        concise: 'Great idea — filming a dedicated parallel git worktrees + subagents walkthrough next week.'
+        direct: '@linus_stack Filming that exact parallel worktree + scoped-lock pattern for an upcoming follow-up.',
+        friendly: 'Love that request @linus_stack! Putting parallel git worktrees + subagent locks onto the build queue.',
+        concise: 'Great idea — adding a dedicated parallel git worktrees + subagents walkthrough to the build queue.'
       }
     },
     {
@@ -2258,8 +2258,8 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
       answered: false,
       creatorReply: null,
       defaultDrafts: {
-        direct: '@nina_ml Good catch — add `-p 3001:3001` and bind `0.0.0.0` instead of `localhost` inside Docker. Updating the README now.',
-        friendly: 'Thanks for flagging that @nina_ml! Bind `0.0.0.0` with `-p 3001:3001` in Docker — pushing the README fix today.',
+        direct: '@nina_ml Good catch — add `-p 3001:3001` and bind `0.0.0.0` instead of `localhost` inside Docker. Updating the README right away.',
+        friendly: 'Thanks for flagging that @nina_ml! Bind `0.0.0.0` with `-p 3001:3001` in Docker — updating the README now.',
         concise: 'Bind `0.0.0.0` and expose `-p 3001:3001` in Docker — updating the README now.'
       }
     },
@@ -2366,13 +2366,13 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
       answered: true,
       creatorReply: {
         author: '@creatorlab',
-        text: 'Queued up for next week’s M4 Max re-test alongside Qwen 2.5 Coder 32B.',
+        text: 'Queued up for the upcoming M4 Max re-test alongside Qwen 2.5 Coder 32B.',
         postedAt: '1d ago'
       },
       defaultDrafts: {
-        direct: '@alex_chen Queued up for next week’s M4 Max re-test.',
-        friendly: 'Already queued for next week @alex_chen!',
-        concise: 'Added DeepSeek R1 Distill 32B to next week’s test run.'
+        direct: '@alex_chen Queued up for the upcoming M4 Max re-test.',
+        friendly: 'Already queued for the upcoming M4 Max benchmark @alex_chen!',
+        concise: 'Added DeepSeek R1 Distill 32B to the next benchmark run.'
       }
     },
     {
@@ -2426,7 +2426,7 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
   return {
     mode: isLive ? 'Live API' : 'Demo Mode',
     channel: '@creatorlab',
-    replyVelocityLift: '+19% VPH',
+    replyVelocityLift: '+19%',
     avgResponseTime: '42m avg',
     videos,
     comments

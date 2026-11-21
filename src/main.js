@@ -957,7 +957,9 @@ const commentsState = {
   sendingId: null,
   followupId: null,
   writeScopeError: '',
-  insightsOpen: false
+  insightsOpen: false,
+  sheetOpen: false,
+  filtersOpen: false
 };
 
 async function loadCommentsData(forceRefresh = false) {
@@ -6242,35 +6244,41 @@ function renderCommentsView() {
   const sentimentBadgeClass = (s) =>
     s === 'positive' ? 'yx-badge-good' : s === 'critical' ? 'yx-badge-problem' : 'yx-badge-info';
 
+  const activeKpiKey =
+    commentsState.topic !== 'all'
+      ? 'topic'
+      : commentsState.sentiment !== 'all'
+        ? 'sentiment'
+        : commentsState.filter === 'unanswered' &&
+            commentsState.videoId === 'all' &&
+            !commentsState.query.trim()
+          ? 'unanswered'
+          : null;
+
   const kpiStripHtml = `
     <section class="yx-cm-kpi-strip" aria-label="Comments overview metrics">
       <button
         type="button"
-        class="yx-card yx-an-kpi-tile ${commentsState.filter === 'unanswered' ? 'is-active' : ''}"
-        data-action="comments-set-filter"
-        data-payload="unanswered"
+        class="yx-card yx-an-kpi-tile yx-cm-kpi-tile ${activeKpiKey === 'unanswered' ? 'is-active' : ''}"
+        data-action="comments-kpi-unanswered"
       >
         <div class="yx-cm-kpi-top">
           <span class="yx-eyebrow">UNANSWERED</span>
-          <span class="yx-badge ${insights.unanswered > 0 ? 'yx-badge-fix' : 'yx-badge-good'}">
-            ${insights.unansweredQuestions} questions
-          </span>
         </div>
         <div class="yx-an-kpi-val">${insights.unanswered}</div>
-        <div class="yx-cm-kpi-note">${insights.answered} of ${insights.total} answered</div>
+        <div class="yx-cm-kpi-note">${insights.unansweredQuestions} questions · ${insights.answered} done</div>
       </button>
 
       <button
         type="button"
-        class="yx-card yx-an-kpi-tile ${commentsState.sentiment === 'positive' ? 'is-active' : ''}"
-        data-action="comments-filter-sentiment"
+        class="yx-card yx-an-kpi-tile yx-cm-kpi-tile ${activeKpiKey === 'sentiment' ? 'is-active' : ''}"
+        data-action="comments-kpi-sentiment"
         data-payload="positive"
       >
         <div class="yx-cm-kpi-top">
-          <span class="yx-eyebrow">SENTIMENT</span>
-          <span class="yx-badge yx-badge-good">${insights.positivePct}% Positive</span>
+          <span class="yx-eyebrow">POSITIVE SENTIMENT</span>
         </div>
-        <div class="yx-an-kpi-val">${insights.positive}/${insights.total}</div>
+        <div class="yx-an-kpi-val">${insights.positivePct}%</div>
         <div class="yx-cm-sent-bar" aria-hidden="true">
           <span class="is-good" style="width:${insights.positivePct}%"></span>
           <span class="is-neutral" style="width:${insights.neutralPct}%"></span>
@@ -6280,25 +6288,23 @@ function renderCommentsView() {
 
       <button
         type="button"
-        class="yx-card yx-an-kpi-tile ${commentsState.topic === insights.topTopic.topic ? 'is-active' : ''}"
-        data-action="comments-toggle-topic"
+        class="yx-card yx-an-kpi-tile yx-cm-kpi-tile ${activeKpiKey === 'topic' ? 'is-active' : ''}"
+        data-action="comments-kpi-topic"
         data-payload="${sanitizeText(insights.topTopic.topic)}"
       >
         <div class="yx-cm-kpi-top">
           <span class="yx-eyebrow">TOP TOPIC</span>
-          <span class="yx-badge yx-badge-info">${insights.topTopic.count} mentions</span>
         </div>
         <div class="yx-cm-kpi-topic">${sanitizeText(insights.topTopic.topic)}</div>
-        <div class="yx-cm-kpi-note">${insights.topTopic.unanswered} waiting for reply</div>
+        <div class="yx-cm-kpi-note">${insights.topTopic.count} mentions · ${insights.topTopic.unanswered} open</div>
       </button>
 
-      <div class="yx-card yx-an-kpi-tile yx-cm-kpi-static">
+      <div class="yx-card yx-an-kpi-tile yx-cm-kpi-tile yx-cm-kpi-static">
         <div class="yx-cm-kpi-top">
-          <span class="yx-eyebrow">REPLY VELOCITY</span>
-          <span class="yx-badge yx-badge-good">${sanitizeText(inbox.avgResponseTime || '42m avg')}</span>
+          <span class="yx-eyebrow">REPLY BOOST</span>
         </div>
-        <div class="yx-an-kpi-val">${sanitizeText(inbox.replyVelocityLift || '+19% VPH')}</div>
-        <div class="yx-cm-kpi-note">First-hour replies lift session depth</div>
+        <div class="yx-an-kpi-val">${sanitizeText(String(inbox.replyVelocityLift || '+19%').replace(/\s*VPH/i, ''))}</div>
+        <div class="yx-cm-kpi-note">First-hour reply lift</div>
       </div>
     </section>
   `;
@@ -6392,31 +6398,51 @@ function renderCommentsView() {
     { id: 'replied', label: `Replied (${insights.answered})` }
   ];
 
-  const hasActiveSubFilters =
-    commentsState.videoId !== 'all' ||
-    commentsState.sentiment !== 'all' ||
-    commentsState.topic !== 'all' ||
-    Boolean(commentsState.query.trim());
+  const activeSubCount =
+    (commentsState.videoId !== 'all' ? 1 : 0) +
+    (commentsState.sentiment !== 'all' ? 1 : 0) +
+    (commentsState.topic !== 'all' ? 1 : 0) +
+    (commentsState.query.trim() ? 1 : 0);
+
+  const hasAnyFilter = commentsState.filter !== 'all' || activeSubCount > 0;
 
   const toolbarHtml = `
     <section class="yx-cm-toolbar" aria-label="Filter comments">
-      <div class="yx-cm-filter-chips" role="group" aria-label="Inbox view filter">
-        ${filterChips
-          .map(
-            (chip) => `
+      <div class="yx-cm-toolbar-row">
+        <div class="yx-cm-filter-chips" role="group" aria-label="Inbox view filter">
+          ${filterChips
+            .map(
+              (chip) => `
+            <button
+              type="button"
+              class="yx-kw-chip ${commentsState.filter === chip.id ? 'is-active' : ''}"
+              data-action="comments-set-filter"
+              data-payload="${chip.id}"
+            >
+              ${sanitizeText(chip.label)}
+            </button>
+          `
+            )
+            .join('')}
+        </div>
+        <div class="yx-cm-toolbar-actions">
           <button
             type="button"
-            class="yx-kw-chip ${commentsState.filter === chip.id ? 'is-active' : ''}"
-            data-action="comments-set-filter"
-            data-payload="${chip.id}"
+            class="yx-btn-ghost yx-cm-filter-toggle"
+            data-action="comments-toggle-filters"
+            aria-expanded="${commentsState.filtersOpen ? 'true' : 'false'}"
           >
-            ${sanitizeText(chip.label)}
+            ${icon('sliders-horizontal', { size: 15 })}
+            <span>${activeSubCount > 0 ? `Filters (${activeSubCount})` : 'Filters'}</span>
           </button>
-        `
-          )
-          .join('')}
+          ${
+            hasAnyFilter
+              ? `<button type="button" class="yx-link-quiet" data-action="comments-clear-filters">Reset</button>`
+              : ''
+          }
+        </div>
       </div>
-      <div class="yx-cm-filter-controls">
+      <div class="yx-cm-filter-controls ${commentsState.filtersOpen ? 'is-open' : ''}">
         <select id="yx-cm-video-select" class="yx-an-select" aria-label="Filter comments by video">
           <option value="all" ${commentsState.videoId === 'all' ? 'selected' : ''}>All Videos</option>
           ${(inbox.videos || [])
@@ -6440,11 +6466,6 @@ function renderCommentsView() {
           placeholder="Search viewer, topic, or comment..."
           aria-label="Search comments"
         />
-        ${
-          hasActiveSubFilters
-            ? `<button type="button" class="yx-link-quiet" data-action="comments-clear-filters">Reset</button>`
-            : ''
-        }
       </div>
     </section>
   `;
@@ -6478,6 +6499,15 @@ function renderCommentsView() {
     .map((c) => {
       const isSelected = selected && selected.id === c.id;
       const isSending = commentsState.sendingId === c.id;
+      const secondBadge =
+        !c.answered && c.isQuestion
+          ? `<span class="yx-badge yx-badge-fix">Question</span>`
+          : c.isSuperfan
+            ? `<span class="yx-badge yx-badge-info">Superfan</span>`
+            : '';
+      const metaLine = c.answered
+        ? `${sanitizeText(c.topic)} · ${c.likes} likes · Replied ${sanitizeText(c.creatorReply?.postedAt || 'Just now')}`
+        : `${sanitizeText(c.topic)} · ${c.likes} likes`;
       return `
         <article class="yx-card yx-cm-item ${isSelected ? 'is-selected' : ''} ${c.answered ? 'is-answered' : ''}">
           <button
@@ -6493,8 +6523,7 @@ function renderCommentsView() {
                 <div>
                   <div class="yx-cm-author-row">
                     <strong class="yx-cm-author">${sanitizeText(c.author)}</strong>
-                    ${c.isSuperfan ? `<span class="yx-badge yx-badge-info">Superfan</span>` : ''}
-                    ${c.isQuestion ? `<span class="yx-badge yx-badge-fix">Question</span>` : ''}
+                    ${secondBadge}
                   </div>
                   <div class="yx-cm-meta">${sanitizeText(c.videoTitle)} · ${sanitizeText(c.publishedAt)}</div>
                 </div>
@@ -6504,18 +6533,10 @@ function renderCommentsView() {
             <p class="yx-cm-text">${sanitizeText(c.text)}</p>
           </button>
           <div class="yx-cm-item-foot">
-            <div class="yx-cm-foot-tags">
-              <span class="yx-tag-pill">${sanitizeText(c.topic)}</span>
-              <span class="yx-muted yx-cm-likes">${c.likes} likes</span>
-              ${
-                c.answered
-                  ? `<span class="yx-badge yx-badge-good">Replied</span>`
-                  : ''
-              }
-            </div>
+            <span class="yx-cm-foot-meta">${metaLine}</span>
             ${
               c.answered
-                ? `<span class="yx-muted yx-cm-replied-at">${sanitizeText(c.creatorReply?.postedAt || 'Sent')}</span>`
+                ? ''
                 : `<button
                     type="button"
                     class="yx-btn-ghost yx-btn-sm"
@@ -6540,13 +6561,24 @@ function renderCommentsView() {
 
   const composerHtml = selected
     ? `
-    <aside class="yx-card yx-cm-composer" aria-label="AI Reply Studio">
+    <div class="yx-cm-sheet-backdrop ${commentsState.sheetOpen ? 'is-open' : ''}" data-action="comments-close-sheet"></div>
+    <aside class="yx-card yx-cm-composer ${commentsState.sheetOpen ? 'is-sheet-open' : ''}" aria-label="AI Reply Studio">
       <div class="yx-cm-composer-head">
         <div>
           <div class="yx-eyebrow">AI REPLY STUDIO</div>
           <h3 class="yx-cm-composer-title">Reply to ${sanitizeText(selected.author)}</h3>
         </div>
-        <span class="yx-badge ${sentimentBadgeClass(selected.sentiment)}">${sanitizeText(sentimentLabel(selected.sentiment))}</span>
+        <div class="yx-cm-composer-head-right">
+          <span class="yx-badge ${sentimentBadgeClass(selected.sentiment)}">${sanitizeText(sentimentLabel(selected.sentiment))}</span>
+          <button
+            type="button"
+            class="yx-btn-ghost yx-cm-sheet-close"
+            data-action="comments-close-sheet"
+            aria-label="Close reply panel"
+          >
+            ${icon('x', { size: 18 })}
+          </button>
+        </div>
       </div>
 
       <div class="yx-cm-context-card">
@@ -7606,29 +7638,70 @@ async function handleActionClick(btn) {
   } else if (act === 'earnings-sort') {
     earningsState.sortBy = payload || 'estRevenue';
     renderStage();
+  } else if (act === 'comments-kpi-unanswered') {
+    commentsState.filter = 'unanswered';
+    commentsState.sentiment = 'all';
+    commentsState.topic = 'all';
+    commentsState.videoId = 'all';
+    commentsState.query = '';
+    commentsState.followupId = null;
+    commentsState.sheetOpen = false;
+    renderStage();
+  } else if (act === 'comments-kpi-sentiment') {
+    const nextSent = payload || 'positive';
+    if (commentsState.sentiment === nextSent) {
+      commentsState.sentiment = 'all';
+    } else {
+      commentsState.sentiment = nextSent;
+      commentsState.filter = 'all';
+      commentsState.topic = 'all';
+    }
+    commentsState.followupId = null;
+    commentsState.sheetOpen = false;
+    renderStage();
+  } else if (act === 'comments-kpi-topic') {
+    const nextTopic = payload || 'all';
+    if (commentsState.topic === nextTopic) {
+      commentsState.topic = 'all';
+    } else {
+      commentsState.topic = nextTopic;
+      commentsState.filter = 'all';
+      commentsState.sentiment = 'all';
+    }
+    commentsState.followupId = null;
+    commentsState.sheetOpen = false;
+    renderStage();
   } else if (act === 'comments-set-filter') {
     commentsState.filter = payload || 'unanswered';
     commentsState.followupId = null;
+    commentsState.sheetOpen = false;
     renderStage();
   } else if (act === 'comments-toggle-topic') {
     commentsState.topic = commentsState.topic === payload ? 'all' : (payload || 'all');
+    if (commentsState.topic !== 'all') {
+      commentsState.sentiment = 'all';
+    }
     renderStage();
   } else if (act === 'comments-filter-sentiment') {
     commentsState.sentiment = commentsState.sentiment === payload ? 'all' : (payload || 'all');
+    if (commentsState.sentiment !== 'all') {
+      commentsState.topic = 'all';
+    }
     renderStage();
-  } else if (act === 'comments-clear-filters') {
-    commentsState.filter = 'unanswered';
-    commentsState.videoId = 'all';
-    commentsState.sentiment = 'all';
-    commentsState.topic = 'all';
-    commentsState.query = '';
+  } else if (act === 'comments-toggle-filters') {
+    commentsState.filtersOpen = !commentsState.filtersOpen;
     renderStage();
-  } else if (act === 'comments-show-all') {
+  } else if (act === 'comments-close-sheet') {
+    commentsState.sheetOpen = false;
+    renderStage();
+  } else if (act === 'comments-clear-filters' || act === 'comments-show-all') {
     commentsState.filter = 'all';
     commentsState.videoId = 'all';
     commentsState.sentiment = 'all';
     commentsState.topic = 'all';
     commentsState.query = '';
+    commentsState.filtersOpen = false;
+    commentsState.sheetOpen = false;
     renderStage();
   } else if (act === 'comments-select') {
     const comment = commentsState.data?.comments?.find((c) => c.id === payload);
@@ -7636,6 +7709,7 @@ async function handleActionClick(btn) {
       commentsState.selectedId = comment.id;
       commentsState.followupId = null;
       commentsState.writeScopeError = '';
+      commentsState.sheetOpen = true;
       if (!(comment.id in commentsState.drafts) && comment.defaultDrafts?.[commentsState.voice]) {
         commentsState.drafts[comment.id] = comment.defaultDrafts[commentsState.voice];
       }
@@ -7711,6 +7785,7 @@ async function handleActionClick(btn) {
       postedAt: 'Just now'
     };
     commentsState.followupId = null;
+    commentsState.sheetOpen = false;
     const nextFiltered = CommentsAdapter.filterComments(commentsState.data?.comments || [], {
       filter: commentsState.filter,
       videoId: commentsState.videoId,
@@ -8209,6 +8284,10 @@ function initShell() {
       openCommandPalette();
     } else if (e.key === 'Escape') {
       setNavOpen(false);
+      if (activeRoute === 'comments' && commentsState.sheetOpen) {
+        commentsState.sheetOpen = false;
+        renderStage();
+      }
     }
   });
 }
