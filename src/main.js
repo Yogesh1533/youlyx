@@ -15,13 +15,30 @@ import {
   ThumbnailsAdapter,
   TitlesAdapter,
   AnalyticsAdapter,
-  CommentsAdapter
+  CommentsAdapter,
+  LIVE_CAPABLE_ROUTES,
+  TodayPageAdapter,
+  AnalyticsPageAdapter,
+  CommentsPageAdapter,
+  VideoSeoPageAdapter
 } from './providers/index.js';
 import { renderScriptsView, handleScriptsAction, wireScriptsInputs } from './views/scripts.js';
 import { renderStudioView, handleStudioAction, wireStudioInputs } from './views/studio.js';
 import { renderAbTestsView, handleAbTestsAction, wireAbTestsInputs } from './views/ab-tests.js';
-import { renderChaptersView, handleChaptersAction, wireChaptersInputs } from './views/chapters.js';
-import { renderTranscriptsView, handleTranscriptsAction, wireTranscriptsInputs } from './views/transcripts.js';
+import {
+  chaptersState,
+  loadChaptersData,
+  renderChaptersView,
+  handleChaptersAction,
+  wireChaptersInputs
+} from './views/chapters.js';
+import {
+  transcriptsState,
+  loadTranscriptsData,
+  renderTranscriptsView,
+  handleTranscriptsAction,
+  wireTranscriptsInputs
+} from './views/transcripts.js';
 import {
   socialOutliersState,
   renderSocialOutliersView,
@@ -269,8 +286,12 @@ async function loadVideoSeoData() {
   videoSeoState.loading = true;
   renderStage();
   try {
-    const videos = await YouTubeProvider.getMyVideos();
+    const res = await VideoSeoPageAdapter.load();
+    const videos = res?.data?.videos || [];
     videoSeoState.videos = videos;
+    if (videos.length && !videos.some((v) => v.id === videoSeoState.selectedVideoId)) {
+      videoSeoState.selectedVideoId = videos[0].id;
+    }
     for (const v of videos) {
       if (!videoSeoState.draftsById[v.id]) {
         videoSeoState.draftsById[v.id] = structuredClone(v);
@@ -947,7 +968,8 @@ async function loadAnalyticsData(nextRange = analyticsState.range) {
   analyticsState.loading = true;
   renderStage();
   try {
-    analyticsState.data = await YouTubeProvider.getChannelAnalytics(norm);
+    const res = await AnalyticsPageAdapter.load(norm);
+    analyticsState.data = res?.data || AnalyticsAdapter.getFallbackAnalytics(norm);
     analyticsState.loaded = true;
   } catch {
     analyticsState.data = AnalyticsAdapter.getFallbackAnalytics(norm);
@@ -985,7 +1007,8 @@ async function loadCommentsData(forceRefresh = false) {
   commentsState.loading = true;
   renderStage();
   try {
-    const data = await YouTubeProvider.getComments(forceRefresh);
+    const res = await CommentsPageAdapter.load(forceRefresh);
+    const data = res?.data || CommentsAdapter.getFallbackInbox();
     commentsState.data = data;
     commentsState.loaded = true;
     const list = data?.comments || [];
@@ -1043,7 +1066,8 @@ async function loadTodayData() {
   todayState.loading = true;
   renderStage();
   try {
-    todayState.data = await YouTubeProvider.getTodayDashboard();
+    const res = await TodayPageAdapter.load();
+    todayState.data = res?.data || null;
   } catch {
     // Fallback if server is restarting
   } finally {
@@ -1151,25 +1175,30 @@ function renderSettingsView() {
       : 100;
 
   // Top Row: 3 Cards max (1. YouTube API, 2. Quota & Cache, 3. AI Providers)
+  const ytConnected = Boolean(providers.youtube.connected);
+  const channelLabel = providers.youtube.channelTitle || 'Connected Channel';
+  const channelSub = providers.youtube.channelHandle
+    ? `${providers.youtube.channelHandle} · Read-only live access.`
+    : 'Read-only analytics, comments, and videos.';
+
   const oauthCard = Card({
     eyebrow: 'YouTube API',
     iconName: 'key-round',
-    metric: providers.youtube.connected ? 'Connected' : 'Demo Mode',
+    metric: ytConnected ? channelLabel : 'Demo Mode',
     verdict: {
-      status: providers.youtube.connected ? 'good' : 'fix',
-      text: providers.youtube.writeScopeGranted ? 'Read + Write' : 'PKCE Ready'
+      status: ytConnected ? 'good' : 'fix',
+      text: ytConnected ? 'Live' : 'PKCE Ready'
     },
-    title: 'Own analytics, comments, and video search.',
+    title: ytConnected ? channelSub : 'Read-only analytics, comments, and videos.',
     primaryAction: {
-      label: providers.youtube.connected ? 'Reconnect OAuth' : 'Connect Google OAuth',
-      actionId: 'connect-oauth'
+      label: ytConnected ? 'Disconnect' : 'Connect Google OAuth',
+      actionId: ytConnected ? 'disconnect-oauth' : 'connect-oauth'
     },
     secondaryActions: [
-      { label: 'Request Write Scope (Push SEO)', actionId: 'connect-oauth-write' },
-      { label: 'Refresh Server Status', actionId: 'refresh-status' }
+      { label: 'Refresh Status', actionId: 'refresh-status' }
     ],
     detailsHtml: `
-      <div>Host bound to <code>127.0.0.1:4174</code>. Tokens encrypted with AES-256-GCM.</div>
+      <div>Host bound to <code>127.0.0.1:4174</code>. Scopes: read-only analytics &amp; YouTube.</div>
     `
   });
 
@@ -1177,11 +1206,18 @@ function renderSettingsView() {
     eyebrow: 'Quota & Cache',
     iconName: 'gauge',
     metric: `${quota.usedUnits} / ${quota.dailyLimit}`,
-    verdict: {
-      status: quota.percentUsed < 70 ? 'good' : quota.percentUsed < 90 ? 'fix' : 'problem',
-      text: `${hitRate}% Cache`
-    },
-    title: `${quota.remainingUnits} daily units remaining.`,
+    verdict: quota.warning80
+      ? {
+          status: quota.percentUsed >= 95 ? 'problem' : 'fix',
+          text: `${quota.percentUsed}% Quota`
+        }
+      : {
+          status: 'good',
+          text: `${hitRate}% Cache`
+        },
+    title: quota.warning80
+      ? `Warning: ${quota.usedUnits} of ${quota.dailyLimit} units used.`
+      : `${quota.remainingUnits} daily units remaining.`,
     bodyHtml: `
       <div class="yx-progress-track" aria-label="Quota usage">
         <div class="yx-progress-fill" style="width:${Math.max(4, quota.percentUsed)}%"></div>
@@ -1194,7 +1230,7 @@ function renderSettingsView() {
     },
     secondaryActions: [{ label: 'Ping Server Quota', actionId: 'refresh-status' }],
     detailsHtml: `
-      <div>Cache hits: <strong>${quota.cacheHits}</strong> · Misses: <strong>${quota.cacheMisses}</strong></div>
+      <div>Cache TTL: <strong>15 min</strong> · Hits: <strong>${quota.cacheHits}</strong> · Misses: <strong>${quota.cacheMisses}</strong></div>
     `
   });
 
@@ -6747,18 +6783,33 @@ function renderQueuedStepView(item) {
   `;
 }
 
+function resetLiveCapableRouteCaches() {
+  todayState.data = null;
+  analyticsState.loaded = false;
+  commentsState.loaded = false;
+  videoSeoState.loaded = false;
+  chaptersState.loaded = false;
+  transcriptsState.loaded = false;
+}
+
 function renderStage() {
   const stage = document.getElementById('yx-stage');
   const titleEl = document.getElementById('yx-view-title');
   const viewIconEl = document.getElementById('yx-view-icon');
   const badgeEl = document.getElementById('yx-provider-badge');
   const demoToggle = document.getElementById('yx-demo-toggle');
-  const { demoMode } = getProviderState();
+  const { demoMode, providers, routeModes, routeNotices, quota } = getProviderState();
+  const isLiveCapable = LIVE_CAPABLE_ROUTES.has(activeRoute);
+  const isLiveRoute =
+    !demoMode &&
+    Boolean(providers.youtube?.connected) &&
+    isLiveCapable &&
+    routeModes[activeRoute] === 'live';
 
   demoToggle.checked = demoMode;
-  badgeEl.hidden = ['analytics', 'subscribers', 'earnings'].includes(activeRoute);
-  badgeEl.textContent = demoMode ? 'Demo Mode Active' : 'Live Provider Mode';
-  badgeEl.className = `yx-badge ${demoMode ? 'yx-badge-fix' : 'yx-badge-good'}`;
+  badgeEl.hidden = false;
+  badgeEl.textContent = isLiveRoute ? 'Live' : 'Demo';
+  badgeEl.className = `yx-badge ${isLiveRoute ? 'yx-badge-good' : 'yx-badge-fix'}`;
 
   let foundItem = { id: 'settings', label: 'Settings & Providers', icon: 'settings' };
   for (const g of SIDEBAR_GROUPS) {
@@ -6773,118 +6824,134 @@ function renderStage() {
   if (viewIconEl) {
     viewIconEl.innerHTML = icon(foundItem.icon || 'gauge', { size: 19 });
   }
+
+  const noticeText =
+    routeNotices[activeRoute] ||
+    (quota?.warning80 && isLiveCapable ? quota.warningMessage : '');
+  const noticeBannerHtml = noticeText
+    ? `<div class="yx-mode-notice" role="status">${sanitizeText(noticeText)}</div>`
+    : '';
+
   if (activeRoute === 'today') {
     if (!todayState.data && !todayState.loading) {
       loadTodayData();
       return;
     }
-    stage.innerHTML = renderTodayView();
+    stage.innerHTML = noticeBannerHtml + renderTodayView();
   } else if (activeRoute === 'keywords') {
     if (!keywordsState.data && !keywordsState.loading) {
       loadKeywordsData();
       return;
     }
-    stage.innerHTML = renderKeywordsView();
+    stage.innerHTML = noticeBannerHtml + renderKeywordsView();
   } else if (activeRoute === 'outliers') {
     if (!outliersState.loaded && !outliersState.loading) {
       loadOutliersData();
       return;
     }
-    stage.innerHTML = renderOutliersView();
+    stage.innerHTML = noticeBannerHtml + renderOutliersView();
   } else if (activeRoute === 'trending') {
     if (!trendingState.loaded && !trendingState.loading) {
       loadTrendingData();
       return;
     }
-    stage.innerHTML = renderTrendingView();
+    stage.innerHTML = noticeBannerHtml + renderTrendingView();
   } else if (activeRoute === 'video-seo') {
     if (!videoSeoState.loaded && !videoSeoState.loading) {
       loadVideoSeoData();
       return;
     }
-    stage.innerHTML = renderVideoSeoView();
+    stage.innerHTML = noticeBannerHtml + renderVideoSeoView();
   } else if (activeRoute === 'ideas') {
     if (!ideasState.loaded && !ideasState.loading) {
       loadIdeasData();
       return;
     }
-    stage.innerHTML = renderIdeasView();
+    stage.innerHTML = noticeBannerHtml + renderIdeasView();
   } else if (activeRoute === 'ai-coach') {
     if (!coachState.loaded && !coachState.loading) {
       loadCoachData();
       return;
     }
-    stage.innerHTML = renderAiCoachView();
+    stage.innerHTML = noticeBannerHtml + renderAiCoachView();
   } else if (activeRoute === 'competitors') {
     if (!competitorsState.loaded && !competitorsState.loading) {
       loadCompetitorsData();
       return;
     }
-    stage.innerHTML = renderCompetitorsView();
+    stage.innerHTML = noticeBannerHtml + renderCompetitorsView();
   } else if (activeRoute === 'similar-channels') {
     if (!similarState.loaded && !similarState.loading) {
       loadSimilarData();
       return;
     }
-    stage.innerHTML = renderSimilarChannelsView();
+    stage.innerHTML = noticeBannerHtml + renderSimilarChannelsView();
   } else if (activeRoute === 'titles') {
     if (!titlesState.loaded && !titlesState.loading) {
       loadTitlesData();
       return;
     }
-    stage.innerHTML = renderTitlesView();
+    stage.innerHTML = noticeBannerHtml + renderTitlesView();
   } else if (activeRoute === 'thumbnails') {
     if (!thumbnailsState.loaded && !thumbnailsState.loading) {
       loadThumbnailsData();
       return;
     }
-    stage.innerHTML = renderThumbnailsView();
+    stage.innerHTML = noticeBannerHtml + renderThumbnailsView();
   } else if (activeRoute === 'analytics') {
     if (!analyticsState.loaded && !analyticsState.loading) {
       loadAnalyticsData();
       return;
     }
-    stage.innerHTML = renderAnalyticsView();
+    stage.innerHTML = noticeBannerHtml + renderAnalyticsView();
   } else if (activeRoute === 'subscribers') {
     if (!analyticsState.loaded && !analyticsState.loading) {
       loadAnalyticsData();
       return;
     }
-    stage.innerHTML = renderSubscribersView();
+    stage.innerHTML = noticeBannerHtml + renderSubscribersView();
   } else if (activeRoute === 'earnings') {
     if (!analyticsState.loaded && !analyticsState.loading) {
       loadAnalyticsData();
       return;
     }
-    stage.innerHTML = renderEarningsView();
+    stage.innerHTML = noticeBannerHtml + renderEarningsView();
   } else if (activeRoute === 'comments') {
     if (!commentsState.loaded && !commentsState.loading) {
       loadCommentsData();
       return;
     }
-    stage.innerHTML = renderCommentsView();
+    stage.innerHTML = noticeBannerHtml + renderCommentsView();
   } else if (activeRoute === 'scripts') {
-    stage.innerHTML = renderScriptsView();
+    stage.innerHTML = noticeBannerHtml + renderScriptsView();
   } else if (activeRoute === 'studio') {
-    stage.innerHTML = renderStudioView();
+    stage.innerHTML = noticeBannerHtml + renderStudioView();
   } else if (activeRoute === 'ab-tests') {
-    stage.innerHTML = renderAbTestsView();
+    stage.innerHTML = noticeBannerHtml + renderAbTestsView();
   } else if (activeRoute === 'chapters') {
-    stage.innerHTML = renderChaptersView();
+    if (!chaptersState.loaded && !chaptersState.loading) {
+      loadChaptersData(renderStage);
+      return;
+    }
+    stage.innerHTML = noticeBannerHtml + renderChaptersView();
   } else if (activeRoute === 'transcripts') {
-    stage.innerHTML = renderTranscriptsView();
+    if (!transcriptsState.loaded && !transcriptsState.loading) {
+      loadTranscriptsData(renderStage);
+      return;
+    }
+    stage.innerHTML = noticeBannerHtml + renderTranscriptsView();
   } else if (activeRoute === 'social-outliers') {
-    stage.innerHTML = renderSocialOutliersView();
+    stage.innerHTML = noticeBannerHtml + renderSocialOutliersView();
   } else if (activeRoute === 'scheduler') {
-    stage.innerHTML = renderSchedulerView(getStep10Context());
+    stage.innerHTML = noticeBannerHtml + renderSchedulerView(getStep10Context());
   } else if (activeRoute === 'bookmarks') {
-    stage.innerHTML = renderBookmarksView(getStep10Context());
+    stage.innerHTML = noticeBannerHtml + renderBookmarksView(getStep10Context());
   } else if (activeRoute === 'change-history') {
-    stage.innerHTML = renderChangeHistoryView();
+    stage.innerHTML = noticeBannerHtml + renderChangeHistoryView();
   } else if (activeRoute === 'settings') {
-    stage.innerHTML = renderSettingsView();
+    stage.innerHTML = noticeBannerHtml + renderSettingsView();
   } else {
-    stage.innerHTML = renderQueuedStepView(foundItem);
+    stage.innerHTML = noticeBannerHtml + renderQueuedStepView(foundItem);
   }
 
   wireStageActions(stage);
@@ -6904,11 +6971,13 @@ async function handleActionClick(btn) {
   const act = btn.dataset.action;
   const payload = btn.dataset.payload || '';
   if (act === 'connect-oauth') {
-    const res = await YouTubeProvider.startOAuth(false);
-    showToast(res.message || 'OAuth PKCE session initialized (Read-Only scopes).');
-  } else if (act === 'connect-oauth-write') {
-    const res = await YouTubeProvider.startOAuth(true);
-    showToast(res.message || 'OAuth write scope requested for Push to YouTube.');
+    window.location.assign('/auth/login');
+    return;
+  } else if (act === 'disconnect-oauth') {
+    await YouTubeProvider.disconnectOAuth();
+    resetLiveCapableRouteCaches();
+    renderStage();
+    showToast('Disconnected Google OAuth.');
   } else if (act === 'clear-cache') {
     await clearAllCaches();
     showToast('Client and server response caches cleared.');
@@ -6922,6 +6991,7 @@ async function handleActionClick(btn) {
     showToast(`LLM (${llmRes.mode}) & Image (${imgRes.mode}) verified.`);
   } else if (act === 'toggle-demo-mode') {
     const { demoMode } = getProviderState();
+    resetLiveCapableRouteCaches();
     setDemoMode(!demoMode);
     showToast(`Demo Mode ${!demoMode ? 'enabled' : 'disabled'}.`);
   } else if (act === 'copy-ext-path') {
@@ -8391,9 +8461,29 @@ function initShell() {
   if (cmdIconEl) cmdIconEl.innerHTML = icon('search', { size: 15 });
   syncThemeIcon();
 
-  const routeParam = new URLSearchParams(window.location.search).get('route');
+  const params = new URLSearchParams(window.location.search);
+  const routeParam = params.get('route');
+  const authParam = params.get('auth');
   if (routeParam && SIDEBAR_GROUPS.some((g) => g.items.some((item) => item.id === routeParam))) {
     activeRoute = routeParam;
+  }
+
+  if (authParam) {
+    const authMessages = {
+      connected: 'Connected Google OAuth (read-only).',
+      missing_config: 'Set Google OAuth credentials in .env to connect.',
+      cancelled: 'Google OAuth sign-in cancelled.',
+      invalid_state: 'Invalid OAuth state — please try connecting again.',
+      error: 'Google OAuth sign-in failed — showing Demo data.'
+    };
+    if (authParam === 'connected') {
+      resetLiveCapableRouteCaches();
+      setDemoMode(false);
+    }
+    showToast(authMessages[authParam] || 'Updated OAuth status.');
+    params.delete('auth');
+    const qs = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
   }
 
   renderSidebar();
@@ -8414,6 +8504,7 @@ function initShell() {
   });
 
   document.getElementById('yx-demo-toggle').addEventListener('change', (e) => {
+    resetLiveCapableRouteCaches();
     setDemoMode(e.target.checked);
   });
 

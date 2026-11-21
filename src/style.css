@@ -5368,4 +5368,14 @@ dialog::backdrop {
   }
 }
 
+.yx-mode-notice {
+  padding: 8px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: color-mix(in srgb, var(--yx-fix) 10%, var(--yx-surface));
+  color: var(--yx-text);
+  font-size: 15px;
+  line-height: 1.4;
+}
+
 

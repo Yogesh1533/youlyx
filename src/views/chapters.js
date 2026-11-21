@@ -1,11 +1,44 @@
 import { STEP10_VIDEOS, ChaptersAdapter } from '../providers/step10-adapters.js';
+import { ChaptersPageAdapter } from '../providers/index.js';
+import { Skeleton } from '../components/ui.js';
 import { sanitizeText } from '../utils/sanitize.js';
 import { icon } from '../components/icons.js';
 
 export const chaptersState = {
+  loaded: false,
+  loading: false,
+  videos: STEP10_VIDEOS,
   videoId: 'vid-mcp-guide',
   byVideo: ChaptersAdapter.getInitialByVideo()
 };
+
+export async function loadChaptersData(renderStage) {
+  if (chaptersState.loading) return;
+  chaptersState.loading = true;
+  renderStage();
+  try {
+    const res = await ChaptersPageAdapter.load(chaptersState.videoId);
+    const payload = res?.data || {};
+    if (Array.isArray(payload.videos) && payload.videos.length) {
+      chaptersState.videos = payload.videos;
+    }
+    if (payload.byVideo) {
+      chaptersState.byVideo = payload.byVideo;
+    }
+    if (payload.selectedVideoId) {
+      chaptersState.videoId = payload.selectedVideoId;
+    }
+    if (!chaptersState.videos.some((v) => v.id === chaptersState.videoId)) {
+      chaptersState.videoId = chaptersState.videos[0]?.id || 'vid-mcp-guide';
+    }
+    chaptersState.loaded = true;
+  } catch {
+    chaptersState.loaded = true;
+  } finally {
+    chaptersState.loading = false;
+    renderStage();
+  }
+}
 
 function getCurrentChapters() {
   if (!chaptersState.byVideo[chaptersState.videoId]) {
@@ -15,10 +48,13 @@ function getCurrentChapters() {
 }
 
 export function renderChaptersView() {
+  if (chaptersState.loading) {
+    return `<div class="yx-card">${Skeleton({ lines: 5 })}</div>`;
+  }
   const list = getCurrentChapters();
-  const vid = STEP10_VIDEOS.find((v) => v.id === chaptersState.videoId) || STEP10_VIDEOS[0];
+  const vid = chaptersState.videos.find((v) => v.id === chaptersState.videoId) || chaptersState.videos[0] || STEP10_VIDEOS[0];
   const startsAtZero = (list[0]?.time || '').trim() === '00:00';
-  const keywordWords = vid.keyword.split(/\s+/).filter((w) => w.length > 2);
+  const keywordWords = String(vid.keyword || '').split(/\s+/).filter((w) => w.length > 2);
   const matchedKeywords = list.filter((c) =>
     keywordWords.some((w) => c.title.toLowerCase().includes(w))
   ).length;
@@ -73,11 +109,11 @@ export function renderChaptersView() {
     <section class="yx-s10-toolbar" aria-label="Chapter video selector">
       <div class="yx-s10-toolbar-group">
         <select id="yx-chapters-video" class="yx-an-select" aria-label="Select video for chapters">
-          ${STEP10_VIDEOS.map(
+          ${chaptersState.videos.map(
             (v) => `<option value="${sanitizeText(v.id)}" ${chaptersState.videoId === v.id ? 'selected' : ''}>${sanitizeText(v.title)}</option>`
           ).join('')}
         </select>
-        <span class="yx-s10-meta">Target: ${sanitizeText(vid.keyword)}</span>
+        <span class="yx-s10-meta">Target: ${sanitizeText(vid.keyword || 'youtube')}</span>
       </div>
       <button type="button" class="yx-btn-primary" data-action="chapters-copy">
         ${icon('copy', { size: 15 })}

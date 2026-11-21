@@ -1,13 +1,46 @@
 import { STEP10_VIDEOS, TranscriptsAdapter } from '../providers/step10-adapters.js';
+import { TranscriptsPageAdapter } from '../providers/index.js';
+import { Skeleton } from '../components/ui.js';
 import { sanitizeText } from '../utils/sanitize.js';
 import { icon } from '../components/icons.js';
 
 export const transcriptsState = {
+  loaded: false,
+  loading: false,
+  videos: STEP10_VIDEOS,
   videoId: 'vid-mcp-guide',
   query: '',
   onlyHighlights: false,
   byVideo: TranscriptsAdapter.getByVideo()
 };
+
+export async function loadTranscriptsData(renderStage) {
+  if (transcriptsState.loading) return;
+  transcriptsState.loading = true;
+  renderStage();
+  try {
+    const res = await TranscriptsPageAdapter.load(transcriptsState.videoId);
+    const payload = res?.data || {};
+    if (Array.isArray(payload.videos) && payload.videos.length) {
+      transcriptsState.videos = payload.videos;
+    }
+    if (payload.byVideo) {
+      transcriptsState.byVideo = payload.byVideo;
+    }
+    if (payload.selectedVideoId) {
+      transcriptsState.videoId = payload.selectedVideoId;
+    }
+    if (!transcriptsState.videos.some((v) => v.id === transcriptsState.videoId)) {
+      transcriptsState.videoId = transcriptsState.videos[0]?.id || 'vid-mcp-guide';
+    }
+    transcriptsState.loaded = true;
+  } catch {
+    transcriptsState.loaded = true;
+  } finally {
+    transcriptsState.loading = false;
+    renderStage();
+  }
+}
 
 function highlightMatchSafe(text, query) {
   const q = String(query || '').trim();
@@ -32,6 +65,9 @@ function highlightMatchSafe(text, query) {
 }
 
 export function renderTranscriptsView() {
+  if (transcriptsState.loading) {
+    return `<div class="yx-card">${Skeleton({ lines: 5 })}</div>`;
+  }
   const allLines = transcriptsState.byVideo[transcriptsState.videoId] || [];
   const q = transcriptsState.query.trim().toLowerCase();
   const filtered = allLines.filter((line) => {
@@ -90,7 +126,7 @@ export function renderTranscriptsView() {
     <section class="yx-s10-toolbar" aria-label="Transcript search and export">
       <div class="yx-s10-toolbar-group">
         <select id="yx-tr-video" class="yx-an-select" aria-label="Select video transcript">
-          ${STEP10_VIDEOS.map(
+          ${transcriptsState.videos.map(
             (v) => `<option value="${sanitizeText(v.id)}" ${transcriptsState.videoId === v.id ? 'selected' : ''}>${sanitizeText(v.title)}</option>`
           ).join('')}
         </select>

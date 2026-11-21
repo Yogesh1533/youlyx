@@ -3,6 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  READ_ONLY_SCOPES,
+  fetchAuthenticatedChannel,
+  fetchLiveTodayPayload,
+  fetchLiveAnalyticsPayload,
+  fetchLiveCommentsPayload,
+  fetchLiveVideosPayload,
+  fetchLiveChaptersPayload,
+  fetchLiveTranscriptsPayload
+} from './youtube-live.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -76,25 +86,129 @@ function writeStoredTokens(tokenData) {
   fs.writeFileSync(TOKEN_FILE, encryptObject(tokenData), { mode: 0o600 });
 }
 
-// Server-side cache & quota tracker
+function deleteStoredTokens() {
+  if (fs.existsSync(TOKEN_FILE)) {
+    fs.unlinkSync(TOKEN_FILE);
+  }
+}
+
+const SESSION_COOKIE_NAME = 'youlyx_session';
+const CACHE_TTL_MS = 15 * 60 * 1000;
+
+function parseCookies(req) {
+  const out = {};
+  const header = String(req.headers?.cookie || '');
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function safeEqualStrings(a, b) {
+  if (!a || !b) return false;
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function getActiveSession(req) {
+  const tokens = readStoredTokens();
+  if (!tokens?.access_token || !tokens?.sessionId) return null;
+  const cookies = parseCookies(req);
+  if (!safeEqualStrings(cookies[SESSION_COOKIE_NAME], tokens.sessionId)) return null;
+  return tokens;
+}
+
+async function getValidAccessToken(req) {
+  const session = getActiveSession(req);
+  if (!session) return null;
+  if (!session.expires_at || Number(session.expires_at) > Date.now() + 60_000) {
+    return session.access_token;
+  }
+  if (!session.refresh_token) return session.access_token;
+  const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
+  const clientSecret = process.env.YOULYX_GOOGLE_CLIENT_SECRET || '';
+  if (!clientId || !clientSecret) return session.access_token;
+
+  const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: session.refresh_token,
+      grant_type: 'refresh_token'
+    })
+  });
+  if (!refreshRes.ok) {
+    throw new Error('OAuth session expired. Reconnect Google OAuth in Settings.');
+  }
+  const refreshed = await refreshRes.json();
+  const nextSession = {
+    ...session,
+    access_token: refreshed.access_token || session.access_token,
+    expires_at: Date.now() + Number(refreshed.expires_in || 3600) * 1000,
+    updatedAt: new Date().toISOString()
+  };
+  writeStoredTokens(nextSession);
+  return nextSession.access_token;
+}
+
+// Server-side 15-minute TTL cache & daily quota tracker
 const responseCache = new Map();
 const pkceSessions = new Map();
 const demoPostedReplies = new Map();
 
+function getCached(key) {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    responseCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCached(key, value, ttlMs = CACHE_TTL_MS) {
+  responseCache.set(key, {
+    value,
+    expiresAt: Date.now() + ttlMs
+  });
+}
+
+function currentUtcDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
 const quotaState = {
+  day: currentUtcDay(),
   dailyLimit: Number(process.env.YOULYX_DAILY_QUOTA_LIMIT || 10000),
-  usedUnits: 420,
-  cacheHits: 18,
-  cacheMisses: 4,
-  resetAt: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
-  recentCalls: [
-    { endpoint: 'youtube.channels.list (read-only)', cost: 1, cached: true, status: 'OK' },
-    { endpoint: 'youtubeAnalytics.reports.query (7d KPI)', cost: 1, cached: true, status: 'OK' },
-    { endpoint: 'youtube.commentThreads.list', cost: 1, cached: true, status: 'OK' }
-  ]
+  usedUnits: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  resetAt: new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString(),
+  recentCalls: []
 };
 
-function recordQuota(endpoint, cost, cached) {
+function ensureQuotaDay() {
+  const today = currentUtcDay();
+  if (quotaState.day !== today) {
+    quotaState.day = today;
+    quotaState.usedUnits = 0;
+    quotaState.cacheHits = 0;
+    quotaState.cacheMisses = 0;
+    quotaState.recentCalls = [];
+    quotaState.resetAt = new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString();
+  }
+}
+
+function recordQuota(endpoint, cost, cached, status = 'OK') {
+  ensureQuotaDay();
   if (cached) {
     quotaState.cacheHits += 1;
   } else {
@@ -105,16 +219,32 @@ function recordQuota(endpoint, cost, cached) {
     endpoint,
     cost: cached ? 0 : cost,
     cached,
-    status: 'OK',
+    status,
     at: new Date().toISOString()
   });
   quotaState.recentCalls = quotaState.recentCalls.slice(0, 12);
 }
 
-function getProviderStatus() {
-  const tokens = readStoredTokens();
+function getQuotaSnapshot() {
+  ensureQuotaDay();
+  const remainingUnits = Math.max(0, quotaState.dailyLimit - quotaState.usedUnits);
+  const percentUsed = Math.round((quotaState.usedUnits / Math.max(1, quotaState.dailyLimit)) * 100);
+  const warning80 = percentUsed >= 80;
+  return {
+    ...quotaState,
+    remainingUnits,
+    percentUsed,
+    warning80,
+    warningMessage: warning80
+      ? `YouTube quota is at ${percentUsed}% (${quotaState.usedUnits}/${quotaState.dailyLimit}) today.`
+      : '',
+    entriesCached: responseCache.size
+  };
+}
+
+function getProviderStatus(req) {
+  const session = getActiveSession(req);
   const hasYtOAuth = Boolean(process.env.YOULYX_GOOGLE_CLIENT_ID && process.env.YOULYX_GOOGLE_CLIENT_SECRET);
-  const hasYtKey = Boolean(process.env.YOULYX_YOUTUBE_API_KEY);
   const hasLlmKey = Boolean(process.env.YOULYX_LLM_API_KEY);
   const hasImageKey = Boolean(process.env.YOULYX_IMAGE_API_KEY);
 
@@ -122,11 +252,14 @@ function getProviderStatus() {
     youtube: {
       id: 'youtube',
       name: 'YouTube Data & Analytics API',
-      scope: 'Own analytics, comments, video search',
-      connected: Boolean(tokens?.access_token || hasYtKey),
+      scope: 'Read-only analytics, comments, videos',
+      connected: Boolean(session),
       oauthConfigured: hasYtOAuth,
-      writeScopeGranted: Boolean(tokens?.scope?.includes('youtube.force-ssl')),
-      mode: tokens?.access_token || hasYtKey ? 'Live API' : 'Demo Mode'
+      writeScopeGranted: false,
+      channelId: session?.channel?.channelId || '',
+      channelTitle: session?.channel?.channelTitle || '',
+      channelHandle: session?.channel?.channelHandle || '',
+      mode: session ? 'Live' : 'Demo'
     },
     llm: {
       id: 'llm',
@@ -165,14 +298,16 @@ function getProviderStatus() {
   };
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+    'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    ...extraHeaders
   });
   res.end(JSON.stringify(payload));
 }
@@ -215,84 +350,90 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       app: 'Youlyx',
       host: HOST,
-      providers: getProviderStatus(),
-      quota: {
-        ...quotaState,
-        remainingUnits: Math.max(0, quotaState.dailyLimit - quotaState.usedUnits),
-        percentUsed: Math.round((quotaState.usedUnits / quotaState.dailyLimit) * 100),
-        entriesCached: responseCache.size
-      }
+      providers: getProviderStatus(req),
+      quota: getQuotaSnapshot()
     });
   }
 
-  // 2. OAuth 2.0 with PKCE + State Initiation (Read-Only default, Write on explicit Push)
-  if (req.method === 'POST' && url.pathname === '/api/auth/google/start') {
-    const body = await readJsonBody(req).catch(() => ({}));
-    const requireWrite = Boolean(body.writeScope);
+  function createOAuthAuthorizeUrl() {
     const state = crypto.randomBytes(16).toString('hex');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
 
     pkceSessions.set(state, {
       codeVerifier,
-      requireWrite,
       createdAt: Date.now()
     });
 
-    const scopes = [
-      'https://www.googleapis.com/auth/youtube.readonly',
-      'https://www.googleapis.com/auth/yt-analytics.readonly'
-    ];
-    if (requireWrite) {
-      scopes.push('https://www.googleapis.com/auth/youtube.force-ssl');
-    }
-
     const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
     const redirectUri =
-      process.env.YOULYX_GOOGLE_REDIRECT_URI || `http://${HOST}:${PORT}/api/auth/google/callback`;
+      process.env.YOULYX_GOOGLE_REDIRECT_URI || `${ALLOWED_ORIGIN}/auth/callback`;
 
     if (!clientId) {
-      return sendJson(res, 200, {
-        configured: false,
-        message: 'Set YOULYX_GOOGLE_CLIENT_ID in .env to launch live Google OAuth. Running in Demo Mode.',
-        pkceReady: true,
-        requestedScopes: scopes
-      });
+      return { configured: false, authUrl: '', redirectUri };
     }
 
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', clientId);
     authUrl.searchParams.set('redirect_uri', redirectUri);
     authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('scope', scopes.join(' '));
+    authUrl.searchParams.set('scope', READ_ONLY_SCOPES.join(' '));
     authUrl.searchParams.set('state', state);
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
     authUrl.searchParams.set('access_type', 'offline');
     authUrl.searchParams.set('prompt', 'consent');
+    return { configured: true, authUrl: authUrl.toString(), redirectUri };
+  }
 
+  // 2. OAuth 2.0 Read-Only PKCE + State Initiation (/auth/login & /api/auth/google/start)
+  if (req.method === 'GET' && url.pathname === '/auth/login') {
+    const flow = createOAuthAuthorizeUrl();
+    if (!flow.configured) {
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=missing_config` });
+      return res.end();
+    }
+    res.writeHead(302, { Location: flow.authUrl });
+    return res.end();
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/auth/google/start') {
+    const flow = createOAuthAuthorizeUrl();
     return sendJson(res, 200, {
-      configured: true,
-      authUrl: authUrl.toString(),
-      requestedScopes: scopes
+      configured: flow.configured,
+      authUrl: flow.configured ? '/auth/login' : '',
+      requestedScopes: READ_ONLY_SCOPES,
+      message: flow.configured
+        ? 'Redirecting to Google OAuth (read-only)...'
+        : 'Set YOULYX_GOOGLE_CLIENT_ID and YOULYX_GOOGLE_CLIENT_SECRET in .env to connect.'
     });
   }
 
-  // 3. OAuth Callback with State + PKCE Verification
-  if (req.method === 'GET' && url.pathname === '/api/auth/google/callback') {
+  // 3. OAuth Callback with State + PKCE Verification + HttpOnly Session Cookie
+  if (
+    req.method === 'GET' &&
+    (url.pathname === '/auth/callback' || url.pathname === '/api/auth/google/callback')
+  ) {
+    if (url.searchParams.get('error')) {
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=cancelled` });
+      return res.end();
+    }
+
     const state = url.searchParams.get('state') || '';
     const code = url.searchParams.get('code') || '';
     const session = pkceSessions.get(state);
     pkceSessions.delete(state);
 
-    if (!session || !code) {
-      return sendJson(res, 400, { error: 'Invalid or expired OAuth state/code.' });
+    const expired = !session || Date.now() - session.createdAt > 10 * 60 * 1000;
+    if (expired || !code) {
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=invalid_state` });
+      return res.end();
     }
 
     const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
     const clientSecret = process.env.YOULYX_GOOGLE_CLIENT_SECRET || '';
     const redirectUri =
-      process.env.YOULYX_GOOGLE_REDIRECT_URI || `http://${HOST}:${PORT}/api/auth/google/callback`;
+      process.env.YOULYX_GOOGLE_REDIRECT_URI || `${ALLOWED_ORIGIN}/auth/callback`;
 
     try {
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -308,20 +449,55 @@ const server = http.createServer(async (req, res) => {
         })
       });
       const tokenJson = await tokenRes.json();
-      if (!tokenRes.ok) {
-        return sendJson(res, 400, { error: 'OAuth token exchange failed.' });
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=error` });
+        return res.end();
       }
+
+      let channel = { channelId: '', channelTitle: 'Connected Channel', channelHandle: '@youtube', uploadsPlaylistId: '' };
+      try {
+        channel = await fetchAuthenticatedChannel(tokenJson.access_token, recordQuota);
+      } catch {
+        // Keep safe placeholder if channel metadata fetch failed
+      }
+
+      const sessionId = crypto.randomBytes(24).toString('hex');
       writeStoredTokens({
+        sessionId,
         access_token: tokenJson.access_token,
-        refresh_token: tokenJson.refresh_token,
-        scope: tokenJson.scope,
+        refresh_token: tokenJson.refresh_token || '',
+        expires_at: Date.now() + Number(tokenJson.expires_in || 3600) * 1000,
+        scope: tokenJson.scope || READ_ONLY_SCOPES.join(' '),
+        channel,
         updatedAt: new Date().toISOString()
       });
-      res.writeHead(302, { Location: ALLOWED_ORIGIN });
+      responseCache.clear();
+      res.writeHead(302, {
+        Location: `${ALLOWED_ORIGIN}/?route=settings&auth=connected`,
+        'Set-Cookie': `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+      });
       return res.end();
     } catch {
-      return sendJson(res, 500, { error: 'OAuth exchange network error.' });
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=error` });
+      return res.end();
     }
+  }
+
+  // 3b. Disconnect / Clear HttpOnly Session & Server Tokens
+  if (
+    req.method === 'POST' &&
+    (url.pathname === '/auth/logout' || url.pathname === '/api/auth/disconnect')
+  ) {
+    deleteStoredTokens();
+    responseCache.clear();
+    return sendJson(
+      res,
+      200,
+      { ok: true, connected: false, message: 'Disconnected Google OAuth.' },
+      {
+        'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
+      }
+    );
   }
 
   // 4. Server-Side LLMProvider Proxy (Titles, Coach, Scripts, Comment Replies, Daily Ideas)
@@ -338,9 +514,10 @@ const server = http.createServer(async (req, res) => {
     const commentKey = context.commentId ? `:c=${String(context.commentId).trim()}` : '';
     const cacheKey = `llm:${task}:${llmMode}:${prompt}${kw ? `:kw=${kw}` : ''}${voiceKey}${commentKey}${seed ? `:s=${seed}` : ''}`;
 
-    if (responseCache.has(cacheKey)) {
+    const cachedLlm = getCached(cacheKey);
+    if (cachedLlm) {
       recordQuota(`llm.${task}`, 0, true);
-      return sendJson(res, 200, { ...responseCache.get(cacheKey), cached: true });
+      return sendJson(res, 200, { ...cachedLlm, cached: true });
     }
 
     const apiKey = process.env.YOULYX_LLM_API_KEY;
@@ -420,7 +597,7 @@ Return ONLY a JSON array of 10 objects: [{"title":"...","angle":"How-To|Curiosit
                 nextLabel: 'Use in Video SEO →',
                 text: titles.map((t) => t.title).join(' | ')
               };
-              responseCache.set(cacheKey, payload);
+              setCached(cacheKey, payload);
               recordQuota('llm.titles', 5, false);
               return sendJson(res, 200, payload);
             }
@@ -470,7 +647,7 @@ Return ONLY the reply text.`;
                 reply,
                 text: reply
               };
-              responseCache.set(cacheKey, payload);
+              setCached(cacheKey, payload);
               recordQuota('llm.comment_reply', 3, false);
               return sendJson(res, 200, payload);
             }
@@ -509,7 +686,7 @@ Return ONLY the reply text.`;
               nextLabel: 'Open Video SEO →',
               text
             };
-            responseCache.set(cacheKey, payload);
+            setCached(cacheKey, payload);
             recordQuota(`llm.${task}`, llmMode === 'deep' ? 10 : 5, false);
             return sendJson(res, 200, payload);
           }
@@ -526,8 +703,8 @@ Return ONLY the reply text.`;
       model: `${model} (Demo Fallback)`,
       ...demoReply
     };
-    responseCache.set(cacheKey, fallbackPayload);
-    recordQuota(`llm.${task} (demo)`, 1, false);
+    setCached(cacheKey, fallbackPayload);
+    recordQuota(`llm.${task} (demo)`, 0, false);
     return sendJson(res, 200, fallbackPayload);
   }
 
@@ -553,9 +730,10 @@ Return ONLY the reply text.`;
     });
     const cacheKey = `img:${mode}:${styleId}:${prompt}:${hookText}:${instruction}:${iteration}:${adjKey}`;
 
-    if (responseCache.has(cacheKey)) {
+    const cachedImg = getCached(cacheKey);
+    if (cachedImg) {
       recordQuota(mode === 'refine' ? 'image.refine' : 'image.generate', 0, true);
-      return sendJson(res, 200, { ...responseCache.get(cacheKey), cached: true });
+      return sendJson(res, 200, { ...cachedImg, cached: true });
     }
 
     const imageKey = process.env.YOULYX_IMAGE_API_KEY;
@@ -597,7 +775,7 @@ Return ONLY the reply text.`;
               imageUrl: `data:${mime};base64,${b64}`,
               generatedAt: new Date().toISOString()
             };
-            responseCache.set(cacheKey, livePayload);
+            setCached(cacheKey, livePayload);
             recordQuota(mode === 'refine' ? 'image.refine' : 'image.generate', 5, false);
             return sendJson(res, 200, livePayload);
           }
@@ -613,24 +791,68 @@ Return ONLY the reply text.`;
       model: imageModel,
       generatedAt: new Date().toISOString()
     };
-    responseCache.set(cacheKey, payload);
-    recordQuota(mode === 'refine' ? 'image.refine (demo)' : 'image.generate (demo)', 2, false);
+    setCached(cacheKey, payload);
+    recordQuota(mode === 'refine' ? 'image.refine (demo)' : 'image.generate (demo)', 0, false);
     return sendJson(res, 200, payload);
   }
 
-  // 6. YouTubeProvider Today Dashboard Endpoint (Own analytics, VPH, alerts, weekly goals)
-  if (req.method === 'GET' && url.pathname === '/api/youtube/today') {
-    const cacheKey = 'yt:today';
-    if (responseCache.has(cacheKey)) {
-      recordQuota('youtubeAnalytics.today', 0, true);
-      return sendJson(res, 200, { ...responseCache.get(cacheKey), cached: true });
+  // 6. Shared Read-Only Live/Demo Handler for the 8 Live-Capable Pages
+  async function handleReadOnlyYouTubeRoute(cacheBaseKey, endpointLabel, buildDemo, fetchLive) {
+    const wantsLive = url.searchParams.get('mode') === 'live';
+    const cacheKey = `${cacheBaseKey}:${wantsLive ? 'live' : 'demo'}`;
+    const cached = getCached(cacheKey);
+    if (cached) {
+      recordQuota(endpointLabel, 0, true);
+      return sendJson(res, 200, { ...cached, cached: true });
     }
 
-    const tokens = readStoredTokens();
-    const isLive = Boolean(tokens?.access_token || process.env.YOULYX_YOUTUBE_API_KEY);
+    if (!wantsLive) {
+      const demoPayload = { ...buildDemo(), mode: 'Demo' };
+      setCached(cacheKey, demoPayload);
+      recordQuota(`${endpointLabel} (demo)`, 0, false);
+      return sendJson(res, 200, demoPayload);
+    }
 
-    const payload = {
-      mode: isLive ? 'Live API' : 'Demo Mode',
+    const session = getActiveSession(req);
+    if (!session) {
+      return sendJson(res, 200, {
+        ...buildDemo(),
+        mode: 'Demo',
+        fallbackNotice: 'Connect Google OAuth in Settings to enable Live Mode.'
+      });
+    }
+
+    ensureQuotaDay();
+    if (quotaState.usedUnits >= quotaState.dailyLimit) {
+      return sendJson(res, 200, {
+        ...buildDemo(),
+        mode: 'Demo',
+        fallbackNotice: 'Daily YouTube quota limit reached — showing Demo data.'
+      });
+    }
+
+    try {
+      const token = await getValidAccessToken(req);
+      const livePayload = { ...(await fetchLive(token, session)), mode: 'Live' };
+      setCached(cacheKey, livePayload);
+      return sendJson(res, 200, livePayload);
+    } catch (err) {
+      const reason = String(err?.message || '').replace(/\s+/g, ' ').trim();
+      const shortNotice = reason && reason.length <= 72
+        ? `${reason} Showing Demo data.`
+        : 'Live YouTube API unavailable — showing Demo data.';
+      return sendJson(res, 200, {
+        ...buildDemo(),
+        mode: 'Demo',
+        fallbackNotice: shortNotice
+      });
+    }
+  }
+
+  // 6a. Today Dashboard Endpoint
+  if (req.method === 'GET' && url.pathname === '/api/youtube/today') {
+    const buildDemoToday = () => ({
+      mode: 'Demo',
       channelScore: {
         score: 86,
         delta: '+4 vs 7d',
@@ -786,124 +1008,91 @@ Return ONLY the reply text.`;
           details: 'Current daily run-rate: +163 subs/day'
         }
       ]
-    };
+    });
 
-    responseCache.set(cacheKey, payload);
-    recordQuota('youtubeAnalytics.today', 2, false);
-    return sendJson(res, 200, payload);
+    return handleReadOnlyYouTubeRoute(
+      'yt:today',
+      'youtubeAnalytics.today',
+      buildDemoToday,
+      (token, session) => fetchLiveTodayPayload(token, session.channel, recordQuota)
+    );
   }
 
   // 6b. Channel Analytics, Subscribers & Earnings endpoint
   if (req.method === 'GET' && url.pathname === '/api/youtube/analytics') {
     const rawRange = String(url.searchParams.get('range') || '28d').toLowerCase();
     const range = ['7d', '28d', '90d', '365d'].includes(rawRange) ? rawRange : '28d';
-    const cacheKey = `yt:analytics:${range}`;
-    if (responseCache.has(cacheKey)) {
-      recordQuota('youtubeAnalytics.channel', 0, true);
-      return sendJson(res, 200, { ...responseCache.get(cacheKey), cached: true });
-    }
-
-    const tokens = readStoredTokens();
-    const isLive = Boolean(tokens?.access_token || process.env.YOULYX_YOUTUBE_API_KEY);
-    const payload = buildChannelAnalyticsPayload(range, isLive);
-
-    responseCache.set(cacheKey, payload);
-    recordQuota('youtubeAnalytics.channel', 2, false);
-    return sendJson(res, 200, payload);
+    return handleReadOnlyYouTubeRoute(
+      `yt:analytics:${range}`,
+      'youtubeAnalytics.channel',
+      () => buildChannelAnalyticsPayload(range, false),
+      (token) => fetchLiveAnalyticsPayload(token, range, recordQuota, buildChannelAnalyticsPayload)
+    );
   }
 
-  // 6c. Comments Inbox & Reply endpoints
+  // 6c. Comments Inbox & Demo Reply endpoints (Read-Only Live Mode never posts live comments)
   if (req.method === 'GET' && url.pathname === '/api/youtube/comments') {
-    const cacheKey = 'yt:comments:v1';
-    if (responseCache.has(cacheKey)) {
-      recordQuota('youtube.commentThreads.list', 0, true);
-      return sendJson(res, 200, { ...responseCache.get(cacheKey), cached: true });
-    }
-
-    const tokens = readStoredTokens();
-    const isLive = Boolean(tokens?.access_token || process.env.YOULYX_YOUTUBE_API_KEY);
-    const payload = buildCommentsInboxPayload(isLive, demoPostedReplies);
-
-    responseCache.set(cacheKey, payload);
-    recordQuota('youtube.commentThreads.list', 1, false);
-    return sendJson(res, 200, payload);
+    return handleReadOnlyYouTubeRoute(
+      'yt:comments:v1',
+      'youtube.commentThreads.list',
+      () => buildCommentsInboxPayload(false, demoPostedReplies),
+      (token) => fetchLiveCommentsPayload(token, recordQuota)
+    );
   }
 
   if (req.method === 'POST' && url.pathname === '/api/youtube/comments/reply') {
     const body = await readJsonBody(req).catch(() => ({}));
     const commentId = String(body.commentId || '').trim();
-    const parentId = String(body.parentId || commentId).trim();
     const replyText = String(body.replyText || '').trim().slice(0, 500);
     if (!commentId || !replyText) {
       return sendJson(res, 400, { ok: false, error: 'Missing commentId or replyText.' });
     }
 
-    const tokens = readStoredTokens();
-    const hasToken = Boolean(tokens?.access_token);
-    const hasWriteScope = Boolean(tokens?.scope?.includes('youtube.force-ssl'));
-    const demoMode = Boolean(body.demoMode);
-    const postedAt = 'Just now';
-
-    if (hasToken && hasWriteScope && !demoMode) {
-      try {
-        const ytRes = await fetch('https://www.googleapis.com/youtube/v3/comments?part=snippet', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${tokens.access_token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            snippet: {
-              parentId,
-              textOriginal: replyText
-            }
-          })
-        });
-        if (!ytRes.ok) {
-          return sendJson(res, 502, {
-            ok: false,
-            error: 'YouTube comment reply failed. Verify video permissions and quota.'
-          });
-        }
-        responseCache.delete('yt:comments:v1');
-        recordQuota('youtube.comments.insert', 50, false);
-        return sendJson(res, 200, {
-          ok: true,
-          mode: 'Live API',
-          commentId,
-          writeScopeGranted: true,
-          reply: { author: '@creatorlab', text: replyText, postedAt },
-          message: 'Reply published to YouTube.'
-        });
-      } catch {
-        return sendJson(res, 502, {
-          ok: false,
-          error: 'YouTube comment reply failed. Check network and OAuth token.'
-        });
-      }
-    }
-
-    if (hasToken && !hasWriteScope && !demoMode) {
-      return sendJson(res, 403, {
-        ok: false,
-        requiresWriteScope: true,
-        writeScopeGranted: false,
-        message: 'Write scope (youtube.force-ssl) required before posting live replies.'
-      });
-    }
-
-    const reply = { author: '@creatorlab', text: replyText, postedAt };
+    const reply = { author: '@creatorlab', text: replyText, postedAt: 'Just now' };
     demoPostedReplies.set(commentId, reply);
-    responseCache.delete('yt:comments:v1');
-    recordQuota('youtube.comments.insert (demo)', 1, false);
+    responseCache.delete('yt:comments:v1:demo');
+    responseCache.delete('yt:comments:v1:live');
+    recordQuota('youtube.comments.reply (demo)', 0, false);
     return sendJson(res, 200, {
       ok: true,
-      mode: 'Demo Mode',
+      mode: 'Demo',
+      readOnlyLiveMode: true,
       commentId,
-      writeScopeGranted: hasWriteScope,
       reply,
-      message: 'Reply saved in Demo Mode.'
+      message: 'Reply saved in Demo Mode (Live Mode is read-only).'
     });
+  }
+
+  // 6d. Channel Videos (for Video SEO)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/videos') {
+    return handleReadOnlyYouTubeRoute(
+      'yt:videos:v1',
+      'youtube.videos.list',
+      () => ({ mode: 'Demo', videos: null }),
+      (token) => fetchLiveVideosPayload(token, recordQuota)
+    );
+  }
+
+  // 6e. Live Chapters from Video Descriptions
+  if (req.method === 'GET' && url.pathname === '/api/youtube/chapters') {
+    const videoId = String(url.searchParams.get('videoId') || '').trim();
+    return handleReadOnlyYouTubeRoute(
+      `yt:chapters:${videoId || 'default'}`,
+      'youtube.videos.chapters',
+      () => ({ mode: 'Demo', videos: null, byVideo: null }),
+      (token) => fetchLiveChaptersPayload(token, videoId, recordQuota)
+    );
+  }
+
+  // 6f. Live Captions / Transcripts (Read-Only)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/transcripts') {
+    const videoId = String(url.searchParams.get('videoId') || '').trim();
+    return handleReadOnlyYouTubeRoute(
+      `yt:transcripts:${videoId || 'default'}`,
+      'youtube.captions.list',
+      () => ({ mode: 'Demo', videos: null, byVideo: null }),
+      (token) => fetchLiveTranscriptsPayload(token, videoId, recordQuota)
+    );
   }
 
   // 7. Cache clear endpoint for Settings
@@ -912,7 +1101,7 @@ Return ONLY the reply text.`;
     return sendJson(res, 200, { cleared: true, entriesCached: 0 });
   }
 
-  // 8. Push Video SEO Metadata to YouTube (requires youtube.force-ssl in Live mode)
+  // 8. Video SEO Draft Save (Demo-only; Live Mode is read-only)
   if (req.method === 'POST' && url.pathname === '/api/youtube/video/update') {
     const body = await readJsonBody(req).catch(() => ({}));
     const videoId = String(body.videoId || '').trim();
@@ -920,76 +1109,14 @@ Return ONLY the reply text.`;
       return sendJson(res, 400, { ok: false, error: 'Missing videoId.' });
     }
 
-    const title = String(body.title || '').trim().slice(0, 100);
-    const description = String(body.description || '').trim().slice(0, 5000);
-    const rawTags = Array.isArray(body.tags) ? body.tags : [];
-    const tags = [];
-    let tagChars = 0;
-    for (const raw of rawTags) {
-      const t = String(raw || '').trim();
-      if (!t || tagChars + t.length > 500) continue;
-      tags.push(t);
-      tagChars += t.length;
-    }
-
-    const tokens = readStoredTokens();
-    const hasToken = Boolean(tokens?.access_token);
-    const hasWriteScope = Boolean(tokens?.scope?.includes('youtube.force-ssl'));
-    const demoMode = Boolean(body.demoMode);
-
-    if (hasToken && hasWriteScope) {
-      try {
-        const ytRes = await fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet', {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${tokens.access_token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            id: videoId,
-            snippet: { title, description, tags, categoryId: '28' }
-          })
-        });
-        if (!ytRes.ok) {
-          return sendJson(res, 502, {
-            ok: false,
-            error: 'YouTube update failed. Verify video ownership and quota.'
-          });
-        }
-        recordQuota('youtube.videos.update', 50, false);
-        return sendJson(res, 200, {
-          ok: true,
-          mode: 'Live API',
-          videoId,
-          writeScopeGranted: true,
-          updatedAt: new Date().toISOString()
-        });
-      } catch {
-        return sendJson(res, 502, {
-          ok: false,
-          error: 'YouTube update failed. Verify video ownership and quota.'
-        });
-      }
-    }
-
-    if (hasToken && !hasWriteScope && !demoMode) {
-      return sendJson(res, 403, {
-        ok: false,
-        requiresWriteScope: true,
-        writeScopeGranted: false,
-        message: 'Write scope (youtube.force-ssl) required before pushing changes.'
-      });
-    }
-
-    recordQuota('youtube.videos.update (demo)', 1, false);
+    recordQuota('youtube.videos.update (demo)', 0, false);
     return sendJson(res, 200, {
       ok: true,
-      mode: 'Demo Mode',
+      mode: 'Demo',
+      readOnlyLiveMode: true,
       videoId,
-      writeScopeGranted: hasWriteScope,
-      writeScopeChecked: true,
       updatedAt: new Date().toISOString(),
-      message: 'Changes synced in Demo Mode. Connect Google OAuth write scope for live YouTube pushes.'
+      message: 'Draft saved in Demo Mode (Live Mode is read-only).'
     });
   }
 

@@ -5,28 +5,40 @@
 // - KeywordAdapter, OutlierAdapter, TrendingAdapter, SocialAdapter: Default to Demo Mode until live source connected
 // - Full response caching + quota telemetry
 
+import { LIVE_CAPABLE_ROUTES, createLivePageAdapters } from './live-adapters.js';
+
+export { LIVE_CAPABLE_ROUTES };
+
+const CACHE_TTL_MS = 15 * 60 * 1000;
 const clientCache = new Map();
 
 const state = {
   demoMode: true,
+  routeModes: {},
+  routeNotices: {},
   quota: {
     dailyLimit: 10000,
-    usedUnits: 420,
-    remainingUnits: 9580,
-    percentUsed: 4,
-    cacheHits: 18,
-    cacheMisses: 4,
-    entriesCached: 6
+    usedUnits: 0,
+    remainingUnits: 10000,
+    percentUsed: 0,
+    warning80: false,
+    warningMessage: '',
+    cacheHits: 0,
+    cacheMisses: 0,
+    entriesCached: 0
   },
   providers: {
     youtube: {
       id: 'youtube',
       name: 'YouTube Data & Analytics API',
-      scope: 'Own analytics, comments, search',
+      scope: 'Read-only analytics, comments, videos',
       connected: false,
       oauthConfigured: false,
       writeScopeGranted: false,
-      mode: 'Demo Mode'
+      channelId: '',
+      channelTitle: '',
+      channelHandle: '',
+      mode: 'Demo'
     },
     llm: {
       id: 'llm',
@@ -85,12 +97,21 @@ export function getProviderState() {
 
 export function setDemoMode(enabled) {
   state.demoMode = Boolean(enabled);
+  if (state.demoMode) {
+    state.routeModes = {};
+    state.routeNotices = {};
+  }
   notify();
+}
+
+export function setRouteMode(routeId, mode, notice = '') {
+  state.routeModes[routeId] = mode === 'live' ? 'live' : 'demo';
+  state.routeNotices[routeId] = notice || '';
 }
 
 export async function refreshServerStatus() {
   try {
-    const res = await fetch('/api/status');
+    const res = await fetch('/api/status', { credentials: 'include' });
     if (!res.ok) return state;
     const data = await res.json();
     if (data.providers) state.providers = { ...state.providers, ...data.providers };
@@ -102,15 +123,17 @@ export async function refreshServerStatus() {
   return state;
 }
 
-export async function cachedRequest(key, fetcher) {
-  if (clientCache.has(key)) {
+export async function cachedRequest(key, fetcher, ttlMs = CACHE_TTL_MS) {
+  const cached = clientCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
     state.quota.cacheHits += 1;
     notify();
-    return clientCache.get(key);
+    return cached.value;
   }
+  if (cached) clientCache.delete(key);
   state.quota.cacheMisses += 1;
   const result = await fetcher();
-  clientCache.set(key, result);
+  clientCache.set(key, { value: result, expiresAt: Date.now() + ttlMs });
   state.quota.entriesCached = clientCache.size;
   notify();
   return result;
@@ -120,7 +143,7 @@ export async function clearAllCaches() {
   clientCache.clear();
   state.quota.entriesCached = 0;
   try {
-    await fetch('/api/cache/clear', { method: 'POST' });
+    await fetch('/api/cache/clear', { method: 'POST', credentials: 'include' });
   } catch {
     // ignore
   }
@@ -128,32 +151,47 @@ export async function clearAllCaches() {
 }
 
 export const YouTubeProvider = {
-  async startOAuth(writeScope = false) {
+  async startOAuth() {
     const res = await fetch('/api/auth/google/start', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ writeScope })
+      body: JSON.stringify({})
     });
     return res.json();
   },
-  async getTodayDashboard() {
-    return cachedRequest('yt:today', async () => {
-      const res = await fetch('/api/youtube/today');
+  async disconnectOAuth() {
+    clientCache.clear();
+    state.routeModes = {};
+    state.routeNotices = {};
+    state.demoMode = true;
+    const res = await fetch('/auth/logout', {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json();
+    await refreshServerStatus();
+    return data;
+  },
+  async getTodayDashboard(mode = 'demo') {
+    const normMode = mode === 'live' ? 'live' : 'demo';
+    return cachedRequest(`yt:today:${normMode}`, async () => {
+      const res = await fetch(`/api/youtube/today?mode=${normMode}`, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     });
   },
-  async getChannelAnalytics(range = '28d') {
+  async getChannelAnalytics(range = '28d', mode = 'demo') {
     const norm = ['7d', '28d', '90d', '365d'].includes(String(range).toLowerCase())
       ? String(range).toLowerCase()
       : '28d';
-    return cachedRequest(`yt:analytics:${norm}`, async () => {
-      try {
-        const res = await fetch(`/api/youtube/analytics?range=${encodeURIComponent(norm)}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-      } catch {
-        return AnalyticsAdapter.getFallbackAnalytics(norm);
-      }
+    const normMode = mode === 'live' ? 'live' : 'demo';
+    return cachedRequest(`yt:analytics:${norm}:${normMode}`, async () => {
+      const res = await fetch(`/api/youtube/analytics?range=${encodeURIComponent(norm)}&mode=${normMode}`, {
+        credentials: 'include'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
     });
   },
   async searchVideos(query) {
@@ -320,26 +358,50 @@ export const YouTubeProvider = {
   async getMyVideos() {
     return cachedRequest('yt:my-videos', async () => structuredClone(MY_CHANNEL_VIDEOS));
   },
+  async getLiveVideos() {
+    return cachedRequest('yt:videos:live', async () => {
+      const res = await fetch('/api/youtube/videos?mode=live', { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    });
+  },
+  async getLiveChapters(videoId = '') {
+    return cachedRequest(`yt:chapters:${videoId || 'default'}:live`, async () => {
+      const res = await fetch(`/api/youtube/chapters?videoId=${encodeURIComponent(videoId)}&mode=live`, {
+        credentials: 'include'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    });
+  },
+  async getLiveTranscripts(videoId = '') {
+    return cachedRequest(`yt:transcripts:${videoId || 'default'}:live`, async () => {
+      const res = await fetch(`/api/youtube/transcripts?videoId=${encodeURIComponent(videoId)}&mode=live`, {
+        credentials: 'include'
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    });
+  },
   async updateVideoMetadata({ videoId, title, description, tags, demoMode }) {
     const res = await fetch('/api/youtube/video/update', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ videoId, title, description, tags, demoMode })
     });
     return res.json();
   },
-  async getComments(forceRefresh = false) {
+  async getComments(forceRefresh = false, mode = 'demo') {
+    const normMode = mode === 'live' ? 'live' : 'demo';
+    const key = `yt:comments:${normMode}`;
     if (forceRefresh) {
-      clientCache.delete('yt:comments');
+      clientCache.delete(key);
     }
-    return cachedRequest('yt:comments', async () => {
-      try {
-        const res = await fetch('/api/youtube/comments');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-      } catch {
-        return CommentsAdapter.getFallbackInbox();
-      }
+    return cachedRequest(key, async () => {
+      const res = await fetch(`/api/youtube/comments?mode=${normMode}`, { credentials: 'include' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
     });
   },
   async postCommentReply({ commentId, parentId, replyText, demoMode }) {
@@ -4002,3 +4064,21 @@ export const CommentsAdapter = {
     };
   }
 };
+
+export const {
+  TodayPageAdapter,
+  AnalyticsPageAdapter,
+  SubscribersPageAdapter,
+  EarningsPageAdapter,
+  CommentsPageAdapter,
+  VideoSeoPageAdapter,
+  ChaptersPageAdapter,
+  TranscriptsPageAdapter
+} = createLivePageAdapters({
+  YouTubeProvider,
+  AnalyticsAdapter,
+  CommentsAdapter,
+  getProviderState,
+  setRouteMode,
+  getDemoMyVideos: () => structuredClone(MY_CHANNEL_VIDEOS)
+});
