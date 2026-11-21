@@ -1,0 +1,20 @@
+{
+  "name": "youlyx",
+  "version": "1.0.0",
+  "description": "Youlyx — Creator growth suite and Chrome Extension for AI & tech education YouTube channels",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite --host 127.0.0.1 --port 4173",
+    "dev:server": "node server/index.mjs",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "generate:icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  },
+  "dependencies": {
+    "lucide": "^1.77.0"
+  }
+}

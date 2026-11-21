@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Youlyx — AI Coach Side Panel</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: #090d16;
+        color: #f8fafc;
+        font-size: 15px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid #1f2937;
+        padding-bottom: 12px;
+        margin-bottom: 16px;
+      }
+      .brand {
+        font-weight: 800;
+        font-size: 18px;
+        color: #38bdf8;
+      }
+      .card {
+        background: #111827;
+        border: 1px solid #1f2937;
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 16px;
+      }
+      .score-row {
+        display: flex;
+        gap: 8px;
+        margin: 12px 0;
+      }
+      .score-box {
+        background: #1e293b;
+        padding: 8px 10px;
+        border-radius: 8px;
+        flex: 1;
+      }
+      .score-box span {
+        display: block;
+        font-size: 12px;
+        color: #94a3b8;
+      }
+      .score-box strong {
+        font-size: 16px;
+        color: #34d399;
+      }
+      .btn {
+        width: 100%;
+        background: #38bdf8;
+        color: #090d16;
+        border: none;
+        padding: 10px 12px;
+        border-radius: 8px;
+        font-weight: 800;
+        font-size: 15px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <span class="brand">Youlyx Side Panel</span>
+      <span style="font-size:12px;color:#34d399;font-weight:800">MV3 Active</span>
+    </div>
+
+    <div class="card">
+      <div id="sp-video-title" style="font-weight:700">Loading active video…</div>
+      <div class="score-row">
+        <div class="score-box">
+          <span>SEO Score</span>
+          <strong id="sp-seo-score">92/100</strong>
+        </div>
+        <div class="score-box">
+          <span>Velocity</span>
+          <strong id="sp-vph" style="color:#38bdf8">418 VPH</strong>
+        </div>
+        <div class="score-box">
+          <span>Outlier</span>
+          <strong id="sp-outlier" style="color:#fbbf24">10.9×</strong>
+        </div>
+      </div>
+      <button type="button" class="btn" id="sp-refresh-btn">Audit Active Tab</button>
+    </div>
+
+    <div class="card">
+      <div id="sp-coach-ideas" style="margin-bottom:12px"></div>
+      <button type="button" class="btn" id="sp-generate-btn">Generate 3 Higher-CTR Titles</button>
+    </div>
+
+    <script type="module" src="./sidepanel.js"></script>
+  </body>
+</html>
