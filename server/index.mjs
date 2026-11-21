@@ -37,8 +37,9 @@ function loadDotEnv() {
 loadDotEnv();
 
 const HOST = '127.0.0.1';
-const PORT = Number(process.env.YOULYX_API_PORT || 4174);
-const ALLOWED_ORIGIN = process.env.YOULYX_WEB_ORIGIN || 'http://127.0.0.1:4173';
+const PORT = Number(process.env.YOULYX_PORT || 4173);
+const ALLOWED_ORIGIN = process.env.YOULYX_WEB_ORIGIN || `http://${HOST}:${PORT}`;
+const DIST_DIR = path.resolve(rootDir, 'dist');
 const TOKEN_FILE = path.join(__dirname, '.tokens.enc');
 
 // Derive 32-byte key for AES-256-GCM encryption of OAuth tokens at rest
@@ -127,13 +128,18 @@ function getActiveSession(req) {
 async function getValidAccessToken(req) {
   const session = getActiveSession(req);
   if (!session) return null;
-  if (!session.expires_at || Number(session.expires_at) > Date.now() + 60_000) {
+  const expiresAt = Number(session.expires_at || 0);
+  if (!expiresAt || expiresAt > Date.now() + 60_000) {
     return session.access_token;
   }
-  if (!session.refresh_token) return session.access_token;
   const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.YOULYX_GOOGLE_CLIENT_SECRET || '';
-  if (!clientId || !clientSecret) return session.access_token;
+  if (!session.refresh_token || !clientId || !clientSecret) {
+    if (expiresAt <= Date.now()) {
+      throw new Error('OAuth session expired. Reconnect Google OAuth in Settings.');
+    }
+    return session.access_token;
+  }
 
   const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -312,6 +318,133 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
+function sendPlainText(res, status, message) {
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store'
+  });
+  res.end(message);
+}
+
+function sendPlainAuthErrorPage(res, status, title, message) {
+  const safeHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 48px auto; max-width: 520px; padding: 0 20px; color: #111827; line-height: 1.5; }
+    h1 { font-size: 20px; margin-bottom: 8px; }
+    p { font-size: 15px; color: #374151; margin-bottom: 20px; }
+    a { font-size: 15px; color: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <h1>${title}</h1>
+  <p>${message}</p>
+  <a href="/?route=settings">Back to Settings</a>
+</body>
+</html>`;
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'"
+  });
+  res.end(safeHtml);
+}
+
+const STATIC_MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
+};
+
+const BLOCKED_STATIC_ROOTS = new Set([
+  'src',
+  'server',
+  'scripts',
+  'node_modules',
+  'chrome-extension',
+  'package.json',
+  'package-lock.json',
+  'vite.config.js'
+]);
+
+function serveStaticDist(req, res, url) {
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname || '/');
+  } catch {
+    return sendPlainText(res, 404, 'Not found');
+  }
+
+  if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    return sendPlainText(res, 404, 'Not found');
+  }
+
+  const segments = decodedPath.split('/').filter(Boolean);
+  if (
+    segments.some((seg) => seg === '.' || seg === '..' || seg.startsWith('.')) ||
+    (segments.length > 0 && BLOCKED_STATIC_ROOTS.has(segments[0]))
+  ) {
+    return sendPlainText(res, 404, 'Not found');
+  }
+
+  const relPath = segments.length === 0 ? 'index.html' : segments.join('/');
+  const indexHtmlPath = path.join(DIST_DIR, 'index.html');
+  const candidate = path.resolve(DIST_DIR, relPath);
+  if (candidate !== indexHtmlPath && !candidate.startsWith(DIST_DIR + path.sep)) {
+    return sendPlainText(res, 404, 'Not found');
+  }
+
+  if (relPath === 'index.html' && !fs.existsSync(candidate)) {
+    return sendPlainText(res, 503, 'Production build missing. Run npm run build.');
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(candidate);
+  } catch {
+    return sendPlainText(res, 404, 'Not found');
+  }
+  if (!stat.isFile()) {
+    return sendPlainText(res, 404, 'Not found');
+  }
+
+  const ext = path.extname(candidate).toLowerCase();
+  const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+  const cacheControl =
+    ext === '.html'
+      ? 'no-cache'
+      : relPath.startsWith('assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=300';
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': stat.size,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': cacheControl
+  });
+  if (req.method === 'HEAD') {
+    return res.end();
+  }
+  return fs.createReadStream(candidate).pipe(res);
+}
+
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
@@ -414,20 +547,33 @@ const server = http.createServer(async (req, res) => {
     req.method === 'GET' &&
     (url.pathname === '/auth/callback' || url.pathname === '/api/auth/google/callback')
   ) {
+    const state = url.searchParams.get('state') || '';
+    const session = state ? pkceSessions.get(state) : null;
+    if (state) pkceSessions.delete(state);
+
+    const expired = !state || !session || Date.now() - session.createdAt > 10 * 60 * 1000;
+    if (expired) {
+      return sendPlainAuthErrorPage(
+        res,
+        400,
+        'Sign-in rejected',
+        'Missing, mismatched, or expired OAuth state. Return to Settings and try connecting again.'
+      );
+    }
+
     if (url.searchParams.get('error')) {
       res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=cancelled` });
       return res.end();
     }
 
-    const state = url.searchParams.get('state') || '';
     const code = url.searchParams.get('code') || '';
-    const session = pkceSessions.get(state);
-    pkceSessions.delete(state);
-
-    const expired = !session || Date.now() - session.createdAt > 10 * 60 * 1000;
-    if (expired || !code) {
-      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=invalid_state` });
-      return res.end();
+    if (!code) {
+      return sendPlainAuthErrorPage(
+        res,
+        400,
+        'Sign-in rejected',
+        'Missing OAuth authorization code. Return to Settings and try connecting again.'
+      );
     }
 
     const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
@@ -796,30 +942,45 @@ Return ONLY the reply text.`;
     return sendJson(res, 200, payload);
   }
 
-  // 6. Shared Read-Only Live/Demo Handler for the 8 Live-Capable Pages
+  // 6. Shared Read-Only Live/Demo Handler (server decides from valid OAuth token; ignores client mode query param)
   async function handleReadOnlyYouTubeRoute(cacheBaseKey, endpointLabel, buildDemo, fetchLive) {
-    const wantsLive = url.searchParams.get('mode') === 'live';
-    const cacheKey = `${cacheBaseKey}:${wantsLive ? 'live' : 'demo'}`;
-    const cached = getCached(cacheKey);
-    if (cached) {
-      recordQuota(endpointLabel, 0, true);
-      return sendJson(res, 200, { ...cached, cached: true });
-    }
-
-    if (!wantsLive) {
+    const session = getActiveSession(req);
+    if (!session) {
+      const demoCacheKey = `${cacheBaseKey}:demo`;
+      const cachedDemo = getCached(demoCacheKey);
+      if (cachedDemo) {
+        recordQuota(endpointLabel, 0, true);
+        return sendJson(res, 200, { ...cachedDemo, mode: 'Demo', cached: true });
+      }
       const demoPayload = { ...buildDemo(), mode: 'Demo' };
-      setCached(cacheKey, demoPayload);
+      setCached(demoCacheKey, demoPayload);
       recordQuota(`${endpointLabel} (demo)`, 0, false);
       return sendJson(res, 200, demoPayload);
     }
 
-    const session = getActiveSession(req);
-    if (!session) {
+    let token;
+    try {
+      token = await getValidAccessToken(req);
+    } catch (err) {
+      const reason = String(err?.message || '').replace(/\s+/g, ' ').trim();
       return sendJson(res, 200, {
         ...buildDemo(),
         mode: 'Demo',
-        fallbackNotice: 'Connect Google OAuth in Settings to enable Live Mode.'
+        fallbackNotice: reason && reason.length <= 72
+          ? reason
+          : 'OAuth session invalid — showing Demo data.'
       });
+    }
+
+    if (!token) {
+      return sendJson(res, 200, { ...buildDemo(), mode: 'Demo' });
+    }
+
+    const liveCacheKey = `${cacheBaseKey}:live`;
+    const cachedLive = getCached(liveCacheKey);
+    if (cachedLive) {
+      recordQuota(endpointLabel, 0, true);
+      return sendJson(res, 200, { ...cachedLive, mode: 'Live', cached: true });
     }
 
     ensureQuotaDay();
@@ -832,9 +993,8 @@ Return ONLY the reply text.`;
     }
 
     try {
-      const token = await getValidAccessToken(req);
       const livePayload = { ...(await fetchLive(token, session)), mode: 'Live' };
-      setCached(cacheKey, livePayload);
+      setCached(liveCacheKey, livePayload);
       return sendJson(res, 200, livePayload);
     } catch (err) {
       const reason = String(err?.message || '').replace(/\s+/g, ' ').trim();
@@ -1118,6 +1278,16 @@ Return ONLY the reply text.`;
       updatedAt: new Date().toISOString(),
       message: 'Draft saved in Demo Mode (Live Mode is read-only).'
     });
+  }
+
+  if (
+    (req.method === 'GET' || req.method === 'HEAD') &&
+    !url.pathname.startsWith('/api/') &&
+    url.pathname !== '/api' &&
+    !url.pathname.startsWith('/auth/') &&
+    url.pathname !== '/auth'
+  ) {
+    return serveStaticDist(req, res, url);
   }
 
   return sendJson(res, 404, { error: 'Not found' });
@@ -2561,5 +2731,5 @@ function buildCommentsInboxPayload(isLive, postedRepliesMap) {
 }
 
 server.listen(PORT, HOST, () => {
-  console.log(`Youlyx secure API server bound strictly to http://${HOST}:${PORT}`);
+  console.log(`Youlyx production server bound strictly to http://${HOST}:${PORT}`);
 });

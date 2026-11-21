@@ -1198,7 +1198,7 @@ function renderSettingsView() {
       { label: 'Refresh Status', actionId: 'refresh-status' }
     ],
     detailsHtml: `
-      <div>Host bound to <code>127.0.0.1:4174</code>. Scopes: read-only analytics &amp; YouTube.</div>
+      <div>Host bound to <code>127.0.0.1:4173</code>. Scopes: read-only analytics &amp; YouTube.</div>
     `
   });
 

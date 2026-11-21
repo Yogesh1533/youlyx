@@ -173,21 +173,175 @@ export const YouTubeProvider = {
     await refreshServerStatus();
     return data;
   },
-  async getTodayDashboard(mode = 'demo') {
-    const normMode = mode === 'live' ? 'live' : 'demo';
-    return cachedRequest(`yt:today:${normMode}`, async () => {
-      const res = await fetch(`/api/youtube/today?mode=${normMode}`, { credentials: 'include' });
+  getDemoTodayFallback() {
+    return {
+      mode: 'Demo',
+      channelScore: { score: 86, delta: '+4 vs 7d', verdict: 'Strong Momentum' },
+      vph: {
+        current: 418,
+        baseline: 302,
+        deltaPercent: '+38%',
+        activeVideo: 'I Replaced My Coding Workflow With Local AI Agents',
+        hourlyPoints: [290, 315, 340, 328, 365, 390, 418]
+      },
+      rankedActions: [
+        {
+          id: 'act-title',
+          rank: 1,
+          status: 'fix',
+          verdictText: 'CTR 3.4% (-2.8%)',
+          title: 'Fix title on "MCP Server Guide"',
+          actionLabel: 'Apply AI Title',
+          targetRoute: 'video-seo',
+          fixedTitle: 'Build an MCP Server in 10 Minutes (Zero Boilerplate)'
+        },
+        {
+          id: 'act-comments',
+          rank: 2,
+          status: 'fix',
+          verdictText: '8 Unanswered',
+          title: 'Reply to 8 high-intent viewer comments',
+          actionLabel: 'Reply Now',
+          targetRoute: 'comments'
+        },
+        {
+          id: 'act-post',
+          rank: 3,
+          status: 'good',
+          verdictText: 'Peak Window',
+          title: 'Post Shorts clip Thu 2:00 PM EST',
+          actionLabel: 'Schedule Clip',
+          targetRoute: 'scheduler'
+        }
+      ],
+      alerts: [
+        {
+          id: 'al-spike',
+          type: 'Outlier Spike',
+          status: 'good',
+          badge: '10.9× Outlier Spike',
+          text: '"Local AI Agents" hit 418 VPH (+38% vs baseline).',
+          actionLabel: 'Clip into 2 Shorts',
+          actionId: 'today-alert-spike',
+          targetRoute: 'studio'
+        },
+        {
+          id: 'al-drop',
+          type: 'Sudden Drop',
+          status: 'fix',
+          badge: 'CTR Drop -1.8%',
+          text: '"MCP Server Guide" CTR slipped to 3.4% in 24h.',
+          actionLabel: 'Swap Thumbnail',
+          actionId: 'today-alert-drop',
+          targetRoute: 'thumbnails'
+        },
+        {
+          id: 'al-risk',
+          type: 'Demonetisation Risk',
+          status: 'good',
+          badge: '0 Ad Risks',
+          text: 'All 24 published videos pass ad-safety checks.',
+          actionLabel: 'Scan Draft SEO',
+          actionId: 'today-alert-risk',
+          targetRoute: 'video-seo'
+        }
+      ],
+      kpis: [
+        {
+          id: 'kpi-views',
+          eyebrow: 'VIEWS (7D)',
+          metric: '174.2K',
+          verdict: { status: 'good', text: '+24.8% vs 7d' },
+          title: '36.1K above your 4-week average.',
+          points: [18, 22, 20, 25, 28, 29, 32],
+          actionLabel: 'Open Analytics',
+          targetRoute: 'analytics',
+          details: 'Long-form: 128.4K (74%) · Shorts: 45.8K (26%)'
+        },
+        {
+          id: 'kpi-subs',
+          eyebrow: 'SUBSCRIBERS (7D)',
+          metric: '+1,140',
+          verdict: { status: 'good', text: '+18.2% vs 7d' },
+          title: 'Total channel subscribers: 41,280.',
+          points: [110, 135, 142, 160, 175, 198, 220],
+          actionLabel: 'Top Converters',
+          targetRoute: 'subscribers',
+          details: 'Top converter: "Local AI Agents" (+490 subs)'
+        },
+        {
+          id: 'kpi-ctr',
+          eyebrow: 'IMPRESSION CTR (7D)',
+          metric: '6.4%',
+          verdict: { status: 'good', text: '+0.9% vs 7d' },
+          title: 'Above AI/Tech benchmark (5.2%).',
+          points: [5.4, 5.6, 5.5, 5.9, 6.1, 6.2, 6.4],
+          actionLabel: 'Test Titles',
+          targetRoute: 'titles',
+          details: 'Browse Features CTR: 7.1% · Suggested CTR: 5.3%'
+        },
+        {
+          id: 'kpi-avd',
+          eyebrow: 'AVG VIEW DURATION',
+          metric: '07:42',
+          verdict: { status: 'fix', text: '-14s vs 7d' },
+          title: '54.8% average retention across 14m videos.',
+          points: [485, 478, 472, 468, 465, 460, 462],
+          actionLabel: 'Fix Hook Beat',
+          targetRoute: 'scripts',
+          details: 'First 30s retention: 76% · Mid-video dip at 04:15'
+        }
+      ],
+      weeklyGoals: [
+        {
+          id: 'goal-uploads',
+          eyebrow: 'WEEKLY UPLOADS GOAL',
+          metric: '2 / 3',
+          percent: 67,
+          verdict: { status: 'fix', text: '1 Upload Left' },
+          title: '1 Long-form + 1 Short published this week.',
+          actionLabel: 'Pick Next Idea',
+          targetRoute: 'ideas',
+          details: 'Target cadence: 2 Long-form + 1 Short per week'
+        },
+        {
+          id: 'goal-ctr',
+          eyebrow: 'WEEKLY CTR GOAL',
+          metric: '6.4% / 6.0%',
+          percent: 100,
+          verdict: { status: 'good', text: 'Goal Hit' },
+          title: 'Beating target by +0.4% across 1.9M impressions.',
+          actionLabel: 'View A/B Winner',
+          targetRoute: 'ab-tests',
+          details: 'Winning variant: Terminal Split-Screen (+1.4% lift)'
+        },
+        {
+          id: 'goal-subs',
+          eyebrow: 'WEEKLY SUBS GOAL',
+          metric: '1,140 / 1,500',
+          percent: 76,
+          verdict: { status: 'good', text: '76% On Track' },
+          title: '360 subscribers needed by Sunday 11:59 PM.',
+          actionLabel: 'Boost End Screens',
+          targetRoute: 'video-seo',
+          details: 'Current daily run-rate: +163 subs/day'
+        }
+      ]
+    };
+  },
+  async getTodayDashboard() {
+    return cachedRequest('yt:today', async () => {
+      const res = await fetch('/api/youtube/today', { credentials: 'include' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     });
   },
-  async getChannelAnalytics(range = '28d', mode = 'demo') {
+  async getChannelAnalytics(range = '28d') {
     const norm = ['7d', '28d', '90d', '365d'].includes(String(range).toLowerCase())
       ? String(range).toLowerCase()
       : '28d';
-    const normMode = mode === 'live' ? 'live' : 'demo';
-    return cachedRequest(`yt:analytics:${norm}:${normMode}`, async () => {
-      const res = await fetch(`/api/youtube/analytics?range=${encodeURIComponent(norm)}&mode=${normMode}`, {
+    return cachedRequest(`yt:analytics:${norm}`, async () => {
+      const res = await fetch(`/api/youtube/analytics?range=${encodeURIComponent(norm)}`, {
         credentials: 'include'
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -359,15 +513,15 @@ export const YouTubeProvider = {
     return cachedRequest('yt:my-videos', async () => structuredClone(MY_CHANNEL_VIDEOS));
   },
   async getLiveVideos() {
-    return cachedRequest('yt:videos:live', async () => {
-      const res = await fetch('/api/youtube/videos?mode=live', { credentials: 'include' });
+    return cachedRequest('yt:videos', async () => {
+      const res = await fetch('/api/youtube/videos', { credentials: 'include' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     });
   },
   async getLiveChapters(videoId = '') {
-    return cachedRequest(`yt:chapters:${videoId || 'default'}:live`, async () => {
-      const res = await fetch(`/api/youtube/chapters?videoId=${encodeURIComponent(videoId)}&mode=live`, {
+    return cachedRequest(`yt:chapters:${videoId || 'default'}`, async () => {
+      const res = await fetch(`/api/youtube/chapters?videoId=${encodeURIComponent(videoId)}`, {
         credentials: 'include'
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -375,8 +529,8 @@ export const YouTubeProvider = {
     });
   },
   async getLiveTranscripts(videoId = '') {
-    return cachedRequest(`yt:transcripts:${videoId || 'default'}:live`, async () => {
-      const res = await fetch(`/api/youtube/transcripts?videoId=${encodeURIComponent(videoId)}&mode=live`, {
+    return cachedRequest(`yt:transcripts:${videoId || 'default'}`, async () => {
+      const res = await fetch(`/api/youtube/transcripts?videoId=${encodeURIComponent(videoId)}`, {
         credentials: 'include'
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -392,14 +546,13 @@ export const YouTubeProvider = {
     });
     return res.json();
   },
-  async getComments(forceRefresh = false, mode = 'demo') {
-    const normMode = mode === 'live' ? 'live' : 'demo';
-    const key = `yt:comments:${normMode}`;
+  async getComments(forceRefresh = false) {
+    const key = 'yt:comments';
     if (forceRefresh) {
       clientCache.delete(key);
     }
     return cachedRequest(key, async () => {
-      const res = await fetch(`/api/youtube/comments?mode=${normMode}`, { credentials: 'include' });
+      const res = await fetch('/api/youtube/comments', { credentials: 'include' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     });

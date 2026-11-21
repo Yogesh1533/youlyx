@@ -1036,12 +1036,12 @@ dialog::backdrop {
   box-shadow: inset 0 0 0 1px var(--yx-accent);
 }
 
-/* Toast Notification — Fixed top-right overlay below topbar, away from primary CTAs */
+/* Toast Notification — Fixed bottom-right overlay, never covering header controls */
 .yx-toast-region {
   position: fixed;
-  top: 76px;
+  top: auto;
   right: 24px;
-  bottom: auto;
+  bottom: 24px;
   left: auto;
   transform: none;
   width: max-content;
@@ -1056,12 +1056,13 @@ dialog::backdrop {
 
 @media (width < 640px) {
   .yx-toast-region {
-    top: 72px;
+    top: auto;
+    bottom: 16px;
     left: 16px;
     right: 16px;
     width: auto;
     max-width: none;
-    justify-content: center;
+    justify-content: flex-end;
   }
 }
 

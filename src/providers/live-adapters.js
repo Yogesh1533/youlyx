@@ -11,8 +11,11 @@ export const LIVE_CAPABLE_ROUTES = new Set([
   'transcripts'
 ]);
 
-function deriveFallback(err, resData) {
+function deriveFallback(err, resData, youtubeConnected) {
   if (resData?.fallbackNotice) return resData.fallbackNotice;
+  if (!err && !youtubeConnected) {
+    return 'Connect Google OAuth in Settings to enable Live Mode.';
+  }
   const msg = String(err?.message || '').trim();
   if (msg && msg.length <= 72) return `${msg} Showing Demo data.`;
   return 'Live YouTube API unavailable — showing Demo data.';
@@ -31,6 +34,10 @@ export function createLivePageAdapters({
     return !st.demoMode;
   }
 
+  function isServerConnected() {
+    return Boolean(getProviderState().providers?.youtube?.connected);
+  }
+
   async function runAdapter({ routeId, mirrorRoutes = [], demoFn, liveFn }) {
     const targets = [routeId, ...mirrorRoutes];
     if (!wantsLive()) {
@@ -42,21 +49,28 @@ export function createLivePageAdapters({
     try {
       const data = await liveFn();
       const isLive = String(data?.mode || '').toLowerCase() === 'live';
-      const notice = isLive ? '' : deriveFallback(null, data);
+      const notice = isLive ? '' : deriveFallback(null, data, isServerConnected());
       const mode = isLive ? 'live' : 'demo';
       for (const r of targets) setRouteMode(r, mode, notice);
       return { data, mode, notice };
     } catch (err) {
       const data = await demoFn();
-      const notice = deriveFallback(err, null);
+      const notice = deriveFallback(err, null, isServerConnected());
       for (const r of targets) setRouteMode(r, 'demo', notice);
       return { data, mode: 'demo', notice };
     }
   }
 
   const TodayPageAdapter = {
-    demo: () => YouTubeProvider.getTodayDashboard('demo'),
-    live: () => YouTubeProvider.getTodayDashboard('live'),
+    demo: async () => {
+      if (isServerConnected()) return YouTubeProvider.getDemoTodayFallback();
+      try {
+        return await YouTubeProvider.getTodayDashboard();
+      } catch {
+        return YouTubeProvider.getDemoTodayFallback();
+      }
+    },
+    live: () => YouTubeProvider.getTodayDashboard(),
     load: () =>
       runAdapter({
         routeId: 'today',
@@ -66,19 +80,20 @@ export function createLivePageAdapters({
   };
 
   const AnalyticsPageAdapter = {
-    demo: (range = '28d') => YouTubeProvider.getChannelAnalytics(range, 'demo'),
-    live: (range = '28d') => YouTubeProvider.getChannelAnalytics(range, 'live'),
+    demo: async (range = '28d') => {
+      if (isServerConnected()) return AnalyticsAdapter.getFallbackAnalytics(range);
+      try {
+        return await YouTubeProvider.getChannelAnalytics(range);
+      } catch {
+        return AnalyticsAdapter.getFallbackAnalytics(range);
+      }
+    },
+    live: (range = '28d') => YouTubeProvider.getChannelAnalytics(range),
     load: (range = '28d') =>
       runAdapter({
         routeId: 'analytics',
         mirrorRoutes: ['subscribers', 'earnings'],
-        demoFn: async () => {
-          try {
-            return await AnalyticsPageAdapter.demo(range);
-          } catch {
-            return AnalyticsAdapter.getFallbackAnalytics(range);
-          }
-        },
+        demoFn: () => AnalyticsPageAdapter.demo(range),
         liveFn: () => AnalyticsPageAdapter.live(range)
       })
   };
@@ -96,18 +111,19 @@ export function createLivePageAdapters({
   };
 
   const CommentsPageAdapter = {
-    demo: (forceRefresh = false) => YouTubeProvider.getComments(forceRefresh, 'demo'),
-    live: (forceRefresh = false) => YouTubeProvider.getComments(forceRefresh, 'live'),
+    demo: async (forceRefresh = false) => {
+      if (isServerConnected()) return CommentsAdapter.getFallbackInbox();
+      try {
+        return await YouTubeProvider.getComments(forceRefresh);
+      } catch {
+        return CommentsAdapter.getFallbackInbox();
+      }
+    },
+    live: (forceRefresh = false) => YouTubeProvider.getComments(forceRefresh),
     load: (forceRefresh = false) =>
       runAdapter({
         routeId: 'comments',
-        demoFn: async () => {
-          try {
-            return await CommentsPageAdapter.demo(forceRefresh);
-          } catch {
-            return CommentsAdapter.getFallbackInbox();
-          }
-        },
+        demoFn: () => CommentsPageAdapter.demo(forceRefresh),
         liveFn: () => CommentsPageAdapter.live(forceRefresh)
       })
   };
