@@ -168,7 +168,7 @@ export async function handleTranscriptsAction(act, payload, ctx) {
   } else if (act === 'transcripts-copy-all') {
     await ctx.copyText(TranscriptsAdapter.formatTranscript(lines), 'Copied');
   } else if (act === 'transcripts-copy-srt') {
-    await ctx.copyText(TranscriptsAdapter.formatSrt(lines), 'Copied SRT');
+    await ctx.copyText(TranscriptsAdapter.formatSrt(lines), 'Copied');
   } else if (act === 'transcripts-copy-line') {
     const line = lines.find((l) => l.id === payload);
     if (line) {

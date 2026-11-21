@@ -1150,14 +1150,14 @@ function renderSettingsView() {
       ? Math.round((quota.cacheHits / (quota.cacheHits + quota.cacheMisses)) * 100)
       : 100;
 
-  // Top Row: 3 Cards max (1. Google OAuth + PKCE, 2. Daily Quota Meter & Cache, 3. LLM & Image Providers)
+  // Top Row: 3 Cards max (1. YouTube API, 2. Quota & Cache, 3. AI Providers)
   const oauthCard = Card({
-    eyebrow: 'YOUTUBE DATA & ANALYTICS API',
+    eyebrow: 'YouTube API',
     iconName: 'key-round',
     metric: providers.youtube.connected ? 'Connected' : 'Demo Mode',
     verdict: {
       status: providers.youtube.connected ? 'good' : 'fix',
-      text: providers.youtube.writeScopeGranted ? 'Read + Write' : 'Read-Only PKCE'
+      text: providers.youtube.writeScopeGranted ? 'Read + Write' : 'PKCE Ready'
     },
     title: 'Own analytics, comments, and video search.',
     primaryAction: {
@@ -1174,12 +1174,12 @@ function renderSettingsView() {
   });
 
   const quotaCard = Card({
-    eyebrow: 'YOUTUBE API QUOTA & CACHE',
+    eyebrow: 'Quota & Cache',
     iconName: 'gauge',
     metric: `${quota.usedUnits} / ${quota.dailyLimit}`,
     verdict: {
       status: quota.percentUsed < 70 ? 'good' : quota.percentUsed < 90 ? 'fix' : 'problem',
-      text: `${hitRate}% Cache Hit Rate`
+      text: `${hitRate}% Cache`
     },
     title: `${quota.remainingUnits} daily units remaining.`,
     bodyHtml: `
@@ -1199,12 +1199,12 @@ function renderSettingsView() {
   });
 
   const aiProvidersCard = Card({
-    eyebrow: 'SERVER-SIDE AI PROVIDERS',
+    eyebrow: 'AI Providers',
     iconName: 'cpu',
     metric: `${providers.llm.model}`,
     verdict: {
       status: providers.llm.connected && providers.image.connected ? 'good' : 'fix',
-      text: providers.llm.connected ? 'Live Keys' : 'Demo Fallback'
+      text: providers.llm.connected ? 'Live Keys' : 'Demo Mode'
     },
     title: `LLM + ${providers.image.model} thumbnails.`,
     primaryAction: {
@@ -1218,14 +1218,14 @@ function renderSettingsView() {
     `
   });
 
-  // Second Row: 3 Cards max (Adapter Status for Keywords, Outliers/Trending, Social + MV3 Extension)
+  // Second Row: 3 Cards max (Data Adapters, Chrome Extension, Accessibility)
   const adaptersCard = Card({
-    eyebrow: 'PLUGGABLE DATA ADAPTERS',
+    eyebrow: 'Data Adapters',
     iconName: 'plug',
     metric: demoMode ? '3 Demo Adapters' : 'Live Adapters',
     verdict: {
       status: 'info',
-      text: demoMode ? 'Demo Mode Labelled' : 'Custom Endpoints'
+      text: demoMode ? 'Demo Mode' : 'Custom'
     },
     title: 'Keywords, Outliers, Trending, and TikTok/IG.',
     primaryAction: {
@@ -1239,10 +1239,10 @@ function renderSettingsView() {
   });
 
   const extensionCard = Card({
-    eyebrow: 'CHROME EXTENSION (MANIFEST V3)',
+    eyebrow: 'Chrome Extension',
     iconName: 'puzzle',
     metric: 'Youlyx MV3',
-    verdict: { status: 'good', text: 'Ready to Load' },
+    verdict: { status: 'good', text: 'Ready' },
     title: 'Watch-page SEO overlay, tags, and Side Panel.',
     primaryAction: {
       label: 'Copy Extension Folder Path',
@@ -1255,14 +1255,12 @@ function renderSettingsView() {
   });
 
   const systemCard = Card({
-    eyebrow: 'DESIGN SYSTEM & 5-SECOND RULE',
+    eyebrow: 'Accessibility',
     iconName: 'shield-check',
-    metric: '100% Ready',
-    verdict: { status: 'good', text: 'WCAG AA · 15px+' },
-    title: 'Metric → Verdict → 1-Click Fix verified.',
-    bodyHtml: ScoreMeter({ score: 94, label: 'System Health', delta: 'Verified' }),
+    metric: 'High Contrast',
+    title: 'Keyboard navigation, focus states, and themes.',
     primaryAction: {
-      label: 'Open Command Palette (⌘K)',
+      label: 'Open Command Palette',
       actionId: 'open-cmd-palette',
       variant: 'ghost'
     }
@@ -1275,7 +1273,7 @@ function renderSettingsView() {
       ${aiProvidersCard}
     </section>
 
-    <section class="yx-grid-3" aria-label="Adapters, Extension, and Component Primitives">
+    <section class="yx-grid-3" aria-label="Adapters, Extension, and Accessibility">
       ${adaptersCard}
       ${extensionCard}
       ${systemCard}
@@ -6892,13 +6890,13 @@ function renderStage() {
   wireStageActions(stage);
 }
 
-async function copyText(text, toastLabel) {
+async function copyText(text, toastLabel = 'Copied') {
+  showToast(toastLabel || 'Copied');
   try {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard?.writeText?.(text);
   } catch {
     // ignore clipboard permission in headless preview
   }
-  showToast(toastLabel);
 }
 
 async function handleActionClick(btn) {
@@ -6927,10 +6925,7 @@ async function handleActionClick(btn) {
     setDemoMode(!demoMode);
     showToast(`Demo Mode ${!demoMode ? 'enabled' : 'disabled'}.`);
   } else if (act === 'copy-ext-path') {
-    await copyText(
-      '/Users/yogesh/Developer/apps/youlyx/chrome-extension',
-      'Extension path copied: /Users/yogesh/Developer/apps/youlyx/chrome-extension'
-    );
+    await copyText('/Users/yogesh/Developer/apps/youlyx/chrome-extension', 'Copied');
   } else if (act === 'open-cmd-palette') {
     openCommandPalette();
   } else if (act === 'go-settings') {
@@ -7175,13 +7170,13 @@ async function handleActionClick(btn) {
           : payload === 'description'
             ? cur.description
             : cur.tags.join(', ');
-      await copyText(value, `Copied ${payload} to clipboard.`);
+      await copyText(value, 'Copied');
     }
   } else if (act === 'seo-copy-package') {
     const cur = getActiveSeoDraft();
     if (cur) {
       const pkgText = `TITLE:\n${cur.title}\n\nDESCRIPTION:\n${cur.description}\n\nTAGS:\n${cur.tags.join(', ')}`;
-      await copyText(pkgText, 'Copied full Video SEO package.');
+      await copyText(pkgText, 'Copied');
     }
   } else if (act === 'seo-toggle-all-groups') {
     const groups = ['title', 'description', 'packaging'];
@@ -7449,10 +7444,10 @@ async function handleActionClick(btn) {
     renderStage();
     showToast(fix.summary);
   } else if (act === 'titles-copy-grader') {
-    await copyText(titlesState.graderTitle, 'Title copied to clipboard.');
+    await copyText(titlesState.graderTitle, 'Copied');
   } else if (act === 'titles-copy-item') {
     const found = titlesState.items.find((t) => t.id === payload);
-    if (found) await copyText(found.title, 'Title copied to clipboard.');
+    if (found) await copyText(found.title, 'Copied');
   } else if (act === 'titles-pin-ab') {
     const t = String(titlesState.graderTitle || '').trim();
     if (t) {
@@ -8284,7 +8279,12 @@ const COMMAND_ITEMS = [
   { id: 'cmd-theme', title: 'Action: Toggle Dark / Light Theme', icon: 'sun', badge: 'Theme', type: 'command' }
 ];
 
+let cmdMatches = [];
+let cmdActiveIndex = 0;
+let cmdSuppressOpenUntil = 0;
+
 function openCommandPalette() {
+  if (Date.now() < cmdSuppressOpenUntil) return;
   const dialog = document.getElementById('yx-cmd-dialog');
   const input = document.getElementById('yx-cmd-input');
   input.value = '';
@@ -8293,15 +8293,59 @@ function openCommandPalette() {
   input.focus();
 }
 
+function executeCommandItem(item) {
+  if (!item) return;
+  cmdSuppressOpenUntil = Date.now() + 300;
+  const dialog = document.getElementById('yx-cmd-dialog');
+  if (dialog?.open) dialog.close();
+  if (item.type === 'route') {
+    navigateTo(item.id);
+  } else if (item.id === 'cmd-theme') {
+    toggleTheme();
+  } else if (item.type === 'video') {
+    const videoMap = { 'vid-1': 'vid-local-agents', 'vid-2': 'vid-mcp-guide' };
+    videoSeoState.mode = 'video';
+    videoSeoState.selectedVideoId = videoMap[item.id] || 'vid-mcp-guide';
+    navigateTo('video-seo');
+  } else {
+    showToast(`Selected ${item.title}`);
+  }
+  document.getElementById('yx-stage')?.focus({ preventScroll: true });
+}
+
+function syncCmdHighlight() {
+  const resultsEl = document.getElementById('yx-cmd-results');
+  if (!resultsEl) return;
+  const buttons = resultsEl.querySelectorAll('[data-cmd-index]');
+  buttons.forEach((btn, idx) => {
+    const active = idx === cmdActiveIndex;
+    btn.classList.toggle('is-highlighted', active);
+    btn.setAttribute('aria-selected', String(active));
+    if (active) {
+      btn.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
+
 function renderCommandResults(query) {
   const q = query.trim().toLowerCase();
   const resultsEl = document.getElementById('yx-cmd-results');
   const matches = COMMAND_ITEMS.filter((item) => !q || item.title.toLowerCase().includes(q));
+  cmdMatches = matches;
+  cmdActiveIndex = 0;
 
   resultsEl.innerHTML = matches
     .map(
-      (item) => `
-      <button type="button" class="yx-cmd-item" data-cmd-id="${sanitizeText(item.id)}" data-cmd-type="${sanitizeText(item.type)}">
+      (item, idx) => `
+      <button
+        type="button"
+        class="yx-cmd-item ${idx === 0 ? 'is-highlighted' : ''}"
+        role="option"
+        aria-selected="${idx === 0 ? 'true' : 'false'}"
+        data-cmd-index="${idx}"
+        data-cmd-id="${sanitizeText(item.id)}"
+        data-cmd-type="${sanitizeText(item.type)}"
+      >
         <span class="yx-stat-label-inline">${icon(item.icon, { size: 15 })}<span>${sanitizeText(item.title)}</span></span>
         ${item.badge ? `<span class="yx-badge yx-badge-info">${sanitizeText(item.badge)}</span>` : ''}
       </button>
@@ -8309,22 +8353,14 @@ function renderCommandResults(query) {
     )
     .join('');
 
-  resultsEl.querySelectorAll('[data-cmd-id]').forEach((btn) => {
+  resultsEl.querySelectorAll('[data-cmd-index]').forEach((btn) => {
+    const idx = Number(btn.dataset.cmdIndex);
+    btn.addEventListener('mouseenter', () => {
+      cmdActiveIndex = idx;
+      syncCmdHighlight();
+    });
     btn.addEventListener('click', () => {
-      const dialog = document.getElementById('yx-cmd-dialog');
-      dialog.close();
-      if (btn.dataset.cmdType === 'route') {
-        navigateTo(btn.dataset.cmdId);
-      } else if (btn.dataset.cmdId === 'cmd-theme') {
-        toggleTheme();
-      } else if (btn.dataset.cmdType === 'video') {
-        const videoMap = { 'vid-1': 'vid-local-agents', 'vid-2': 'vid-mcp-guide' };
-        videoSeoState.mode = 'video';
-        videoSeoState.selectedVideoId = videoMap[btn.dataset.cmdId] || 'vid-mcp-guide';
-        navigateTo('video-seo');
-      } else {
-        showToast(`Selected ${btn.textContent.trim()}`);
-      }
+      executeCommandItem(cmdMatches[idx]);
     });
   });
 }
@@ -8386,6 +8422,23 @@ function initShell() {
 
   const cmdInput = document.getElementById('yx-cmd-input');
   cmdInput.addEventListener('input', () => renderCommandResults(cmdInput.value));
+  cmdInput.addEventListener('keydown', (e) => {
+    if (!cmdMatches.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      cmdActiveIndex = (cmdActiveIndex + 1) % cmdMatches.length;
+      syncCmdHighlight();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      cmdActiveIndex = (cmdActiveIndex - 1 + cmdMatches.length) % cmdMatches.length;
+      syncCmdHighlight();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      const chosen = cmdMatches[cmdActiveIndex] || cmdMatches[0];
+      setTimeout(() => executeCommandItem(chosen), 0);
+    }
+  });
 
   window.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
