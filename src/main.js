@@ -19,6 +19,7 @@ import {
 } from './providers/index.js';
 import { renderScriptsView, handleScriptsAction, wireScriptsInputs } from './views/scripts.js';
 import { renderStudioView, handleStudioAction, wireStudioInputs } from './views/studio.js';
+import { renderAbTestsView, handleAbTestsAction, wireAbTestsInputs } from './views/ab-tests.js';
 import {
   Card,
   ScoreMeter,
@@ -6853,6 +6854,8 @@ function renderStage() {
     stage.innerHTML = renderScriptsView();
   } else if (activeRoute === 'studio') {
     stage.innerHTML = renderStudioView();
+  } else if (activeRoute === 'ab-tests') {
+    stage.innerHTML = renderAbTestsView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7812,6 +7815,8 @@ async function handleActionClick(btn) {
     await handleScriptsAction(act, payload, getStep10Context());
   } else if (act.startsWith('studio-')) {
     await handleStudioAction(act, payload, getStep10Context());
+  } else if (act.startsWith('ab-')) {
+    await handleAbTestsAction(act, payload, getStep10Context());
   }
 }
 
@@ -8183,6 +8188,7 @@ function wireStageActions(container) {
 
   wireScriptsInputs(container);
   wireStudioInputs(container, renderStage);
+  wireAbTestsInputs(container);
   wireSeoDelegatedButtons(container);
 }
 
