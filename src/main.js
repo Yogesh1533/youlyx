@@ -17,6 +17,7 @@ import {
   AnalyticsAdapter,
   CommentsAdapter
 } from './providers/index.js';
+import { renderScriptsView, handleScriptsAction, wireScriptsInputs } from './views/scripts.js';
 import {
   Card,
   ScoreMeter,
@@ -6847,6 +6848,8 @@ function renderStage() {
       return;
     }
     stage.innerHTML = renderCommentsView();
+  } else if (activeRoute === 'scripts') {
+    stage.innerHTML = renderScriptsView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7802,7 +7805,41 @@ async function handleActionClick(btn) {
     activeRoute = 'keywords';
     renderSidebar();
     loadKeywordsData(payload || 'claude code git worktree');
+  } else if (act.startsWith('scripts-')) {
+    await handleScriptsAction(act, payload, getStep10Context());
   }
+}
+
+function getStep10Context() {
+  return {
+    renderStage,
+    showToast,
+    copyText,
+    navigateTo,
+    openKeywordResearch(term) {
+      activeRoute = 'keywords';
+      renderSidebar();
+      loadKeywordsData(term || 'mcp server tutorial');
+    },
+    openVideoSeoDraft(title, description) {
+      videoSeoState.mode = 'draft';
+      if (title) videoSeoState.customDraft.title = title;
+      if (description) videoSeoState.customDraft.description = description;
+      navigateTo('video-seo');
+      showToast('Loaded into Video SEO.');
+    },
+    openVideoSeoById(videoId) {
+      videoSeoState.mode = 'video';
+      videoSeoState.selectedVideoId = videoId || 'vid-mcp-guide';
+      navigateTo('video-seo');
+    },
+    keywordsSavedTerms: keywordsState.savedTerms,
+    savedVideoIds,
+    ideasSavedIds: ideasState.savedIds,
+    outliersList: outliersState.items,
+    trendingList: trendingState.items,
+    ideasList: ideasState.items
+  };
 }
 
 function wireSeoDelegatedButtons(container) {
@@ -8139,6 +8176,7 @@ function wireStageActions(container) {
     });
   }
 
+  wireScriptsInputs(container);
   wireSeoDelegatedButtons(container);
 }
 
