@@ -21,6 +21,7 @@ import { renderScriptsView, handleScriptsAction, wireScriptsInputs } from './vie
 import { renderStudioView, handleStudioAction, wireStudioInputs } from './views/studio.js';
 import { renderAbTestsView, handleAbTestsAction, wireAbTestsInputs } from './views/ab-tests.js';
 import { renderChaptersView, handleChaptersAction, wireChaptersInputs } from './views/chapters.js';
+import { renderTranscriptsView, handleTranscriptsAction, wireTranscriptsInputs } from './views/transcripts.js';
 import {
   Card,
   ScoreMeter,
@@ -6859,6 +6860,8 @@ function renderStage() {
     stage.innerHTML = renderAbTestsView();
   } else if (activeRoute === 'chapters') {
     stage.innerHTML = renderChaptersView();
+  } else if (activeRoute === 'transcripts') {
+    stage.innerHTML = renderTranscriptsView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7822,6 +7825,8 @@ async function handleActionClick(btn) {
     await handleAbTestsAction(act, payload, getStep10Context());
   } else if (act.startsWith('chapters-')) {
     await handleChaptersAction(act, payload, getStep10Context());
+  } else if (act.startsWith('transcripts-')) {
+    await handleTranscriptsAction(act, payload, getStep10Context());
   }
 }
 
@@ -8195,6 +8200,7 @@ function wireStageActions(container) {
   wireStudioInputs(container, renderStage);
   wireAbTestsInputs(container);
   wireChaptersInputs(container, renderStage);
+  wireTranscriptsInputs(container, renderStage);
   wireSeoDelegatedButtons(container);
 }
 
