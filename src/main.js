@@ -31,6 +31,11 @@ import {
 import { renderSchedulerView, handleSchedulerAction, wireSchedulerInputs } from './views/scheduler.js';
 import { renderBookmarksView, handleBookmarksAction, wireBookmarksInputs } from './views/bookmarks.js';
 import {
+  renderChangeHistoryView,
+  handleChangeHistoryAction,
+  wireChangeHistoryInputs
+} from './views/change-history.js';
+import {
   Card,
   ScoreMeter,
   ActionItem,
@@ -6876,6 +6881,8 @@ function renderStage() {
     stage.innerHTML = renderSchedulerView(getStep10Context());
   } else if (activeRoute === 'bookmarks') {
     stage.innerHTML = renderBookmarksView(getStep10Context());
+  } else if (activeRoute === 'change-history') {
+    stage.innerHTML = renderChangeHistoryView();
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7847,6 +7854,8 @@ async function handleActionClick(btn) {
     await handleSchedulerAction(act, payload, getStep10Context());
   } else if (act.startsWith('bookmarks-')) {
     await handleBookmarksAction(act, payload, getStep10Context());
+  } else if (act.startsWith('history-')) {
+    await handleChangeHistoryAction(act, payload, getStep10Context());
   }
 }
 
@@ -8238,6 +8247,7 @@ function wireStageActions(container) {
   wireSocialOutliersInputs(container, renderStage);
   wireSchedulerInputs(container);
   wireBookmarksInputs(container, renderStage);
+  wireChangeHistoryInputs(container, renderStage);
   wireSeoDelegatedButtons(container);
 }
 
