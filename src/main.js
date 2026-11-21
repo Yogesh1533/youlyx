@@ -28,6 +28,7 @@ import {
   handleSocialOutliersAction,
   wireSocialOutliersInputs
 } from './views/social-outliers.js';
+import { renderSchedulerView, handleSchedulerAction, wireSchedulerInputs } from './views/scheduler.js';
 import {
   Card,
   ScoreMeter,
@@ -6870,6 +6871,8 @@ function renderStage() {
     stage.innerHTML = renderTranscriptsView();
   } else if (activeRoute === 'social-outliers') {
     stage.innerHTML = renderSocialOutliersView();
+  } else if (activeRoute === 'scheduler') {
+    stage.innerHTML = renderSchedulerView(getStep10Context());
   } else if (activeRoute === 'settings') {
     stage.innerHTML = renderSettingsView();
   } else {
@@ -7837,6 +7840,8 @@ async function handleActionClick(btn) {
     await handleTranscriptsAction(act, payload, getStep10Context());
   } else if (act.startsWith('social-')) {
     await handleSocialOutliersAction(act, payload, getStep10Context());
+  } else if (act.startsWith('scheduler-')) {
+    await handleSchedulerAction(act, payload, getStep10Context());
   }
 }
 
@@ -8226,6 +8231,7 @@ function wireStageActions(container) {
   wireChaptersInputs(container, renderStage);
   wireTranscriptsInputs(container, renderStage);
   wireSocialOutliersInputs(container, renderStage);
+  wireSchedulerInputs(container);
   wireSeoDelegatedButtons(container);
 }
 
