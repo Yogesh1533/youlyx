@@ -45,17 +45,16 @@
 ---
 
 ## 3. Data, Providers & Security Rules
-- **Server Proxy (`server/index.mjs`):**
-  - Binds strictly to `127.0.0.1:4174` with strict CORS (`http://127.0.0.1:4173`).
+- **Server Proxy (`server/index.mjs`, `server/youtube-live.mjs`):**
+  - Single production server (`npm start` -> `vite build` + `node server/index.mjs`) bound strictly to `127.0.0.1:4173`, serving `dist/` static assets plus `/api/*` and `/auth/*` while blocking `/src`, `/server`, `/scripts`, `/node_modules`, `/package.json`, dotfiles, and traversal paths (`404`).
   - Reads `.env` (`YOULYX_*` prefix, template in `.env.example`). Never log or expose keys/tokens to the client.
-  - Google OAuth 2.0 with **PKCE (`S256`) + `state` check**. Read-only scopes first (`youtube.readonly`, `yt-analytics.readonly`); write scope (`youtube.force-ssl`) only requested for confirmed **"Push to YouTube"**.
+  - Google OAuth 2.0 with **PKCE (`S256`) + `state` check** (`/auth/login`, `/auth/callback` -> `http://127.0.0.1:4173/auth/callback`). Rejects missing/mismatched/expired `state` with an `HTTP 400` plain HTML error page.
+  - Read-only scopes only: `youtube.readonly`, `yt-analytics.readonly`, `yt-analytics-monetary.readonly`. Live vs Demo is decided server-side from a valid `HttpOnly` session cookie (`youlyx_session`); client `mode=` query params are ignored.
   - Stored tokens encrypted on disk (`server/.tokens.enc`) using **AES-256-GCM**.
-- **Provider & Adapter Layer (`src/providers/index.js`):**
-  - `YouTubeProvider`: Own analytics, comments, video search.
-  - `LLMProvider` (`/api/llm/generate`): Server-side LLM calls for Titles, AI Coach, Scripts, Comment Replies.
-  - `ImageProvider` (`/api/image/generate`): Server-side image generation for Thumbnails.
-  - Pluggable Adapters (`KeywordVolumeAdapter`, `OutlierAndTrendingAdapter`, `TikTokAndInstagramAdapter`): Default to clearly labelled **Demo Mode** until live endpoints are configured.
-  - All calls are cached (client + server) and tracked in the Settings quota meter.
+- **Provider & Adapter Layer (`src/providers/index.js`, `src/providers/live-adapters.js`, `src/providers/step10-adapters.js`):**
+  - `YouTubeProvider` + live page adapters (`Today`, `Channel Analytics`, `Subscribers`, `Earnings`, `Comments`, `Video SEO`, `Chapters`, `Transcripts`): read-only live fetch with 15-min cache, daily 10,000-unit quota meter (80% warning, zero `search.list` calls), and Demo fallback on error.
+  - `LLMProvider` (`/api/llm/generate`) & `ImageProvider` (`/api/image/generate`): server-side proxies with Demo Mode fallback.
+  - `KeywordVolumeAdapter`, `OutlierAndTrendingAdapter`, `TikTokAndInstagramAdapter`, and Step 10 adapters (`Scripts`, `Studio`, `A/B Tests`, `Social`, `Bookmarks`, `Change History`): Demo Mode defaults.
 - **Sanitization (`src/utils/sanitize.js`):**
   - Always pass dynamic strings through `sanitizeText()` before HTML interpolation.
 
@@ -63,13 +62,13 @@
 
 ## 4. Key Files Map
 - `/Users/yogesh/Developer/apps/youlyx/index.html` — App shell, sidebar container, top bar, `⌘K` `<dialog>`.
-- `/Users/yogesh/Developer/apps/youlyx/src/style.css` — Cool Gray + Periwinkle design system, responsive grids, Today/Keywords/Outliers/Video SEO/Ideas/AI Coach/Competitors/Similar Channels/Thumbnails/Titles/Analytics/Subscribers/Earnings/Comments styles.
-- `/Users/yogesh/Developer/apps/youlyx/src/main.js` — Router (`?route=` support), sidebar dropdowns, Command Palette, `renderSettingsView()`, `renderTodayView()`, `renderKeywordsView()`, `renderOutliersView()`, `renderTrendingView()`, `renderVideoSeoView()`, `renderIdeasView()`, `renderAiCoachView()`, `renderCompetitorsView()`, `renderSimilarChannelsView()`, `renderThumbnailsView()`, `renderTitlesView()`, `renderAnalyticsView()`, `renderSubscribersView()`, `renderEarningsView()`, `renderCommentsView()`, action handlers.
+- `/Users/yogesh/Developer/apps/youlyx/src/style.css` — Cool Gray + Periwinkle design system, responsive grids, bottom-right `.yx-toast-region`, and styles for all 25 sidebar routes.
+- `/Users/yogesh/Developer/apps/youlyx/src/main.js` — Router (`?route=` support), sidebar dropdowns, `⌘K` Command Palette, and view renderers/handlers for all 25 routes.
 - `/Users/yogesh/Developer/apps/youlyx/src/components/ui.js` — Reusable primitives: `Card` (`variant: 'ghost'` support), `ScoreMeter`, `Sparkline`, `ActionItem`, `VerdictBadge`, `DataTable`, `ThumbPreview`, `Skeleton`.
 - `/Users/yogesh/Developer/apps/youlyx/src/components/icons.js` — Tree-shaken local `lucide` SVG icon helper (`icon()`).
-- `/Users/yogesh/Developer/apps/youlyx/src/providers/index.js` — Provider & Adapter layer (`YouTubeProvider` incl. `getChannelAnalytics()`, `getComments()`, `postCommentReply()`, `LLMProvider` incl. `generateCommentReply()`, `ImageProvider`, `KeywordVolumeAdapter`, `OutlierAndTrendingAdapter`, `VideoSeoEngine`, `IdeasAdapter`, `CompetitorsAdapter`, `ThumbnailsAdapter`, `TitlesAdapter`, `AnalyticsAdapter`, `CommentsAdapter`) + client cache + Demo Mode state.
+- `/Users/yogesh/Developer/apps/youlyx/src/providers/index.js`, `live-adapters.js`, `step10-adapters.js` — Provider & Adapter layer, 15-min client cache, quota telemetry, and live/demo page adapters.
 - `/Users/yogesh/Developer/apps/youlyx/src/utils/sanitize.js` — `sanitizeText()` and `clampWords()`.
-- `/Users/yogesh/Developer/apps/youlyx/server/index.mjs` — `127.0.0.1:4174` API proxy, OAuth PKCE, AES-256-GCM token store, quota meter, `/api/youtube/today`, `/api/youtube/analytics`, `/api/youtube/comments`, `/api/youtube/comments/reply`, `/api/youtube/video/update`, `/api/llm/generate` (Fast/Deep modes, channel context grounding, 10-title AI generator, creator-voice comment replies), `/api/image/generate` (thumbnail generator & refiner).
+- `/Users/yogesh/Developer/apps/youlyx/server/index.mjs`, `/Users/yogesh/Developer/apps/youlyx/server/youtube-live.mjs` — `127.0.0.1:4173` production server, `dist/` static handler, OAuth PKCE + `state`, AES-256-GCM token store, quota meter, read-only YouTube endpoints, and LLM/Image proxies.
 - `/Users/yogesh/Developer/apps/youlyx/chrome-extension/` — Manifest V3 Chrome Extension (`Youlyx for YouTube`).
 
 ---
@@ -115,9 +114,13 @@
   - Added `YouTubeProvider.getComments()`, `YouTubeProvider.postCommentReply()`, `LLMProvider.generateCommentReply()`, and `CommentsAdapter` (`VOICES`, `computeInsights()`, `filterComments()`, fallback replies) (`src/providers/index.js`).
   - Built `renderCommentsView()`, `commentsState`, 4-tile KPI strip (`Unanswered`, `Sentiment`, `Top Topic`, `Reply Velocity`), collapsible Sentiment & Topic Insights drawer (`Research in Keywords →` handoff), status/video/sentiment/search filters, 1-click `Quick Send`, sticky AI Reply Studio (`Direct & Practical`, `Friendly Builder`, `Short & Crisp` voices, `Regenerate`, `Copy`, single primary `Approve & Send`, follow-up composer) (`src/main.js`, `src/style.css`).
   - Verified `node --check server/index.mjs`, `npm run build`, and desktop browser check on `http://127.0.0.1:4173/?route=comments` (`0` console errors, `1` `.yx-btn-primary`, voice switch, insights drawer, and reply send flow).
-- [ ] **Step 11: `Scripts`, `Studio`, `A/B Tests`, `Chapters`, `Transcripts`, `Library` (`Bookmarks`, `Change History`)** *(NEXT UP)*
-  - Script/outline generator (hook, retention beats, CTA). Studio job queue (clips from long video, b-roll, voiceover, music, motion graphics).
-  - A/B test list + insights (winner, lift %, confidence). Auto chapter generator. Searchable transcript viewer with copy/export.
-  - Library: saved Bookmarks and Video Change History (title/thumb edits vs performance lift).
-- [ ] **Step 12: `Social` (`TikTok + IG Outliers`, `Cross-post Scheduler`) + MV3 Extension Sync**
-  - TikTok + Instagram profile & outlier search, trending sounds, draft & schedule posts/Reels, connected account list, and Chrome Extension (`chrome-extension/`) bookmark/coach sync.
+- [x] **Step 10 (Part 2) & UI Polish: Remaining Sidebar Pages** *(Completed & Verified — commits `0ac70cd` through `fd56e43`)*
+  - Fixed `Comments` sticky/mobile sheet reply panel, 15px+ typography, 2-badge limit, single active KPI filter, bottom toast/44px tap targets, and removed invented dates (`0ac70cd`).
+  - Built & verified all 9 remaining routes: `Scripts` (`d7e377e`), `Studio` (`1f99921`), `A/B Tests` (`90368d8`), `Chapters` (`f760c78`), `Transcripts` (`4e20671`), `TikTok + IG Outliers` (`448b1c0`), `Cross-post Scheduler` (`9df3338`), `Bookmarks` (`e24b0fb`), and `Change History` (`11f3799`).
+  - Polished Settings (`Accessibility` card, 1-line card titles), 3-col -> 1-col KPI grids (no 2+1 orphans), 15px+ badges/meta, Copy toasts, mobile chip wrapping, `⌘K` `Enter` navigation, and 1 primary button per screen (`fd56e43`).
+- [x] **Step 11: Read-Only Live Mode & Production Hardening** *(Completed & Verified — commits `bccb8ad`, `fdf580a`)*
+  - Added read-only Google OAuth PKCE + `state` (`/auth/login`, `/auth/callback`), `HttpOnly` session cookie, AES-256-GCM token storage, 15-min cache, 10k daily quota meter (80% warning, zero `search.list`), and Live/Demo adapters for `Today`, `Channel Analytics`, `Subscribers`, `Earnings`, `Comments`, `Video SEO`, `Chapters`, and `Transcripts` (`bccb8ad`).
+  - Hardened production serving (`vite build` -> `dist/` served by `server/index.mjs` on `127.0.0.1:4173`, blocking `/src`, `/package.json`, dotfiles, and traversal), server-authoritative Live vs Demo mode (ignoring client `mode=` query params), bottom-right `.yx-toast-region`, and plain `HTTP 400` OAuth callback error pages for invalid/missing `state` (`fdf580a`).
+- [ ] **What's Next (Optional Live Testing & Extension Loading)**
+  - Set `YOULYX_GOOGLE_CLIENT_ID`, `YOULYX_GOOGLE_CLIENT_SECRET`, and `YOULYX_TOKEN_ENCRYPTION_KEY` in `.env` (redirect `http://127.0.0.1:4173/auth/callback`), run `npm start`, and connect Google OAuth in Settings to test Live Mode against a real channel.
+  - Optionally configure `YOULYX_LLM_API_KEY` / `YOULYX_IMAGE_API_KEY` in `.env` and load `chrome-extension/` unpacked in Chrome.
