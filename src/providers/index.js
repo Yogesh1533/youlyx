@@ -216,6 +216,20 @@ export async function runLocalShortsClip(payload = {}) {
   }
 }
 
+export async function importYouTubeStudioCsv(csvText) {
+  try {
+    const res = await fetch('/api/analytics/import-csv', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ csvText })
+    });
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
 export async function fetchProviderStatus() {
   try {
     const res = await fetch('/api/providers/status');

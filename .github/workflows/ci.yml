@@ -30,6 +30,7 @@ jobs:
           node --check server/transcripts.mjs
           node --check server/mcp.mjs
           node --check server/media.mjs
+          node --check server/analytics-insights.mjs
           node --check bin/youlyx.mjs
           node --check scripts/dev.mjs
 

@@ -17,10 +17,16 @@ import {
   listChannelComments,
   computeTrueVphMap,
   listPackagingChanges,
-  getStudioMetricsMap
+  getStudioMetricsMap,
+  listStudioCsvVideos
 } from './db.mjs';
 import { fetchYouTubeSuggestions } from './youtube-live.mjs';
 import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
+import {
+  analyzeGrowthQuadrants,
+  computeLaunchRanking,
+  computeBestPublishTimes
+} from './analytics-insights.mjs';
 
 export const MCP_SERVER_INFO = {
   name: 'youlyx-mcp',
@@ -167,6 +173,26 @@ export const MCP_TOOLS = [
         channelId: {
           type: 'string',
           description: 'Optional channel ID. Defaults to active channel.'
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'get_growth_diagnosis',
+    description:
+      'Get 4-Quadrant Growth Diagnosis (Winners to repeat, Hidden Gems with high retention + low CTR to repackage, Hook Fixes), 1-of-10 Launch Ranking, Shorts vs Long-form format split, and Best Time to Post from live API or imported YouTube Studio CSV.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: {
+          type: 'string',
+          description: 'Optional channel ID. Works even without OAuth if a YouTube Studio CSV was imported.'
+        },
+        range: {
+          type: 'string',
+          enum: ['7d', '28d', '90d', '365d'],
+          description: 'Analytics range (default: 28d).'
         }
       },
       additionalProperties: false
@@ -384,6 +410,40 @@ export async function callMcpTool(name, args = {}) {
       minedQuestions: mined.questions,
       videoSentiments: mined.videoSentiments,
       unansweredQuestions: comments.filter((c) => c.isQuestion && !c.answered).slice(0, 15)
+    });
+  }
+
+  if (name === 'get_growth_diagnosis') {
+    const channelId = resolveChannelId(safeArgs.channelId) || '__csv__';
+    const range = ['7d', '28d', '90d', '365d'].includes(safeArgs.range) ? safeArgs.range : '28d';
+    const cached =
+      channelId !== '__csv__'
+        ? getChannelCache(channelId, `yt:analytics:${range}`) || getChannelCache(channelId, 'yt:today')
+        : null;
+    const csvVideos = listStudioCsvVideos(channelId);
+    const studioMap = getStudioMetricsMap(channelId);
+
+    const baseVideos =
+      Array.isArray(cached?.videos) && cached.videos.length > 0
+        ? cached.videos.map((v) => {
+            const vid = v.videoId || v.id;
+            const sm = studioMap[vid];
+            return {
+              ...v,
+              ctrPct: sm?.ctrPct || v.ctrPct || 0,
+              impressions: sm?.impressions || v.impressions || 0
+            };
+          })
+        : csvVideos;
+
+    return toolJsonResult({
+      channelId,
+      source: cached ? 'live-cache' : csvVideos.length > 0 ? 'studio-csv' : 'empty',
+      videoCount: baseVideos.length,
+      formatSplit: cached?.formatSplit || [],
+      launchRanking: computeLaunchRanking(baseVideos),
+      growthQuadrants: analyzeGrowthQuadrants(baseVideos),
+      bestPublishTimes: computeBestPublishTimes(baseVideos)
     });
   }
 

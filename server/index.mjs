@@ -27,6 +27,13 @@ import {
 import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
 import { findFfmpegBinary, buildVerticalClipArgs, runLocalClipExport } from './media.mjs';
 import {
+  parseYouTubeStudioCsv,
+  analyzeGrowthQuadrants,
+  computeLaunchRanking,
+  computeBestPublishTimes,
+  formatAnalyticsCsvExport
+} from './analytics-insights.mjs';
+import {
   CACHE_TTL_MS,
   GLOBAL_DAILY_QUOTA_BUDGET,
   SEARCH_LIST_DAILY_CAP,
@@ -85,7 +92,10 @@ import {
   listCoachMessages,
   clearCoachMessages,
   buildNichePack,
-  importNichePackProfileAndKeywords
+  importNichePackProfileAndKeywords,
+  saveStudioCsvImport,
+  listStudioCsvVideos,
+  getStudioCsvTotals
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -959,12 +969,12 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 2_500_000) {
   return new Promise((resolve, reject) => {
     let raw = '';
     req.on('data', (chunk) => {
       raw += chunk;
-      if (raw.length > 1_000_000) {
+      if (raw.length > maxBytes) {
         reject(new Error('Payload too large'));
       }
     });
@@ -1885,6 +1895,59 @@ const server = http.createServer(async (req, res) => {
       token,
       serverUrl: ALLOWED_ORIGIN
     });
+  }
+
+  // 2o. Zero-Friction YouTube Studio CSV Import (Works with or without Google OAuth!)
+  if (req.method === 'POST' && url.pathname === '/api/analytics/import-csv') {
+    const body = await readJsonBody(req, 3_000_000).catch(() => ({}));
+    const csvText = String(body.csvText || '').trim();
+    if (!csvText) {
+      return sendJson(res, 400, { ok: false, error: 'Upload or paste a YouTube Studio CSV export.' });
+    }
+    const parsed = parseYouTubeStudioCsv(csvText);
+    if (!parsed.ok) {
+      return sendJson(res, 400, { ok: false, error: parsed.error });
+    }
+    const targetChannelId = getSelectedChannelId() || '__csv__';
+    const importedCount = saveStudioCsvImport(targetChannelId, parsed.videos, parsed.totals);
+    if (targetChannelId !== '__csv__') {
+      clearChannelCache(targetChannelId);
+    }
+    const storedVideos = listStudioCsvVideos(targetChannelId);
+    const growthQuadrants = analyzeGrowthQuadrants(storedVideos);
+    const launchRanking = computeLaunchRanking(storedVideos);
+    const bestPublishTimes = computeBestPublishTimes(storedVideos);
+
+    return sendJson(res, 200, {
+      ok: true,
+      channelId: targetChannelId,
+      importedCount,
+      totals: parsed.totals,
+      growthQuadrants,
+      launchRanking,
+      bestPublishTimes
+    });
+  }
+
+  // 2p. 1-Click CSV Export of Analytics + 4-Quadrant Growth Diagnosis
+  if (req.method === 'GET' && url.pathname === '/api/analytics/export') {
+    const rawRange = String(url.searchParams.get('range') || '28d').toLowerCase();
+    const range = ['7d', '28d', '90d', '365d'].includes(rawRange) ? rawRange : '28d';
+    const channelId = getSelectedChannelId() || '__csv__';
+    const cached = channelId !== '__csv__' ? getChannelCache(channelId, `yt:analytics:${range}`) : null;
+    const videos = Array.isArray(cached?.videos) && cached.videos.length > 0
+      ? cached.videos
+      : listStudioCsvVideos(channelId);
+    const quadrants = analyzeGrowthQuadrants(videos);
+    const csv = formatAnalyticsCsvExport(videos, quadrants);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="youlyx-analytics-${range}.csv"`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(csv);
   }
 
   // 0a. Multi-Channel Selection (remembered in server config, not in URL)
@@ -3053,35 +3116,167 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
     );
   }
 
-  // 6b. Channel Analytics, Subscribers & Earnings endpoint
+  // 6b. Channel Analytics, Subscribers & Earnings endpoint (Live API + Studio Sync + Zero-OAuth Studio CSV fallback)
   if (req.method === 'GET' && url.pathname === '/api/youtube/analytics') {
     const rawRange = String(url.searchParams.get('range') || '28d').toLowerCase();
     const range = ['7d', '28d', '90d', '365d'].includes(rawRange) ? rawRange : '28d';
+
+    const activeCtx = await resolveActiveChannelContext(url);
+    if (!activeCtx.channelId || !activeCtx.token) {
+      const csvVideos = listStudioCsvVideos(activeCtx.channelId || '__csv__');
+      if (csvVideos.length > 0) {
+        const totals = getStudioCsvTotals(activeCtx.channelId || '__csv__');
+        const medianViews = computeMedianViews(csvVideos);
+        const totalViews = totals?.views || csvVideos.reduce((acc, v) => acc + v.views, 0);
+        const totalWatchHours =
+          totals?.watchHours || Number(csvVideos.reduce((acc, v) => acc + v.watchHours, 0).toFixed(1));
+        const totalSubs = totals?.subscribers || csvVideos.reduce((acc, v) => acc + v.subsGained, 0);
+        const totalImpressions = totals?.impressions || csvVideos.reduce((acc, v) => acc + v.impressions, 0);
+        const weightedCtr =
+          totals?.ctrPct ||
+          (totalImpressions > 0
+            ? Number(
+                (
+                  csvVideos.reduce((acc, v) => acc + v.ctrPct * v.impressions, 0) / totalImpressions
+                ).toFixed(2)
+              )
+            : 0);
+        const totalReturning = totals?.returningViewers || csvVideos.reduce((acc, v) => acc + v.returningViewers, 0);
+        const totalNew = totals?.newViewers || csvVideos.reduce((acc, v) => acc + v.newViewers, 0);
+        const avgDurSec =
+          totals?.avgViewDurationSec ||
+          Math.round(
+            csvVideos.reduce((acc, v) => acc + v.avgViewDurationSec, 0) / Math.max(csvVideos.length, 1)
+          );
+        const enrichedCsv = csvVideos.map((v) => ({
+          ...v,
+          avd: formatSecTs(v.avgViewDurationSec || 0),
+          outlierScore: medianViews > 0 ? Number((v.views / medianViews).toFixed(1)) : null
+        }));
+        const shortsVids = enrichedCsv.filter((v) => v.format === 'Shorts');
+        const longVids = enrichedCsv.filter((v) => v.format !== 'Shorts');
+        const formatSplit = [
+          longVids.length > 0
+            ? {
+                type: 'VIDEO_ON_DEMAND',
+                label: 'Long-form Videos',
+                views: longVids.reduce((a, v) => a + v.views, 0),
+                sharePct: Math.round(
+                  (longVids.reduce((a, v) => a + v.views, 0) / Math.max(totalViews, 1)) * 100
+                ),
+                watchHours: Number(longVids.reduce((a, v) => a + v.watchHours, 0).toFixed(1)),
+                avdFormatted: formatSecTs(
+                  Math.round(longVids.reduce((a, v) => a + v.avgViewDurationSec, 0) / longVids.length)
+                ),
+                retentionPct: Number(
+                  (longVids.reduce((a, v) => a + (v.avgViewPct || 0), 0) / longVids.length).toFixed(1)
+                ),
+                subsGained: longVids.reduce((a, v) => a + v.subsGained, 0)
+              }
+            : null,
+          shortsVids.length > 0
+            ? {
+                type: 'SHORTS',
+                label: 'YouTube Shorts',
+                views: shortsVids.reduce((a, v) => a + v.views, 0),
+                sharePct: Math.round(
+                  (shortsVids.reduce((a, v) => a + v.views, 0) / Math.max(totalViews, 1)) * 100
+                ),
+                watchHours: Number(shortsVids.reduce((a, v) => a + v.watchHours, 0).toFixed(1)),
+                avdFormatted: formatSecTs(
+                  Math.round(shortsVids.reduce((a, v) => a + v.avgViewDurationSec, 0) / shortsVids.length)
+                ),
+                retentionPct: Number(
+                  (shortsVids.reduce((a, v) => a + (v.avgViewPct || 0), 0) / shortsVids.length).toFixed(1)
+                ),
+                subsGained: shortsVids.reduce((a, v) => a + v.subsGained, 0)
+              }
+            : null
+        ].filter(Boolean);
+
+        return sendJson(res, 200, {
+          mode: 'Studio CSV',
+          connected: true,
+          csvOnly: true,
+          range,
+          rangeLabel: 'Imported YouTube Studio CSV',
+          channelMedianViews: medianViews,
+          channel: {
+            title: 'Studio CSV Import',
+            handle: 'Local CSV Dataset',
+            medianViews
+          },
+          summary: {
+            views: totalViews,
+            watchHours: totalWatchHours,
+            watchTimeHours: totalWatchHours,
+            subscribersNet: totalSubs,
+            subscribersGained: totalSubs,
+            subscribersLost: 0,
+            impressions: totalImpressions,
+            ctr: weightedCtr > 0 ? `${weightedCtr.toFixed(1)}%` : 'Not available',
+            ctrSource: 'Studio CSV',
+            avdFormatted: formatSecTs(avgDurSec),
+            returningViewers: totalReturning,
+            newViewers: totalNew
+          },
+          daily: [],
+          videos: enrichedCsv,
+          formatSplit,
+          launchRanking: computeLaunchRanking(enrichedCsv),
+          growthQuadrants: analyzeGrowthQuadrants(enrichedCsv),
+          bestPublishTimes: computeBestPublishTimes(enrichedCsv),
+          trafficSources: [],
+          geographies: [],
+          devices: []
+        });
+      }
+    }
+
     return handleLiveYouTubeRoute(
       `yt:analytics:${range}`,
       'youtubeAnalytics.channel',
       async (token, channel, recorder) => {
         const live = await fetchLiveAnalyticsPayload(token, range, recorder);
         const studioMap = getStudioMetricsMap(channel.channelId);
+        const csvMap = new Map(listStudioCsvVideos(channel.channelId).map((c) => [c.videoId, c]));
+        const csvTotals = getStudioCsvTotals(channel.channelId);
         const vphMap = computeTrueVphMap(channel.channelId);
         const chStudio = studioMap.__channel__ || null;
+
+        const mergedVideos = (live.videos || []).map((v) => {
+          const vid = v.videoId || v.id;
+          const sm = studioMap[vid];
+          const cv = csvMap.get(vid);
+          const ctrPct = sm?.ctrPct || cv?.ctrPct || 0;
+          const impressions = sm?.impressions || cv?.impressions || null;
+          return {
+            ...v,
+            ctrPct,
+            ctr: ctrPct > 0 ? `${ctrPct.toFixed(1)}%` : v.ctr,
+            impressions,
+            returningViewers: cv?.returningViewers ?? null,
+            newViewers: cv?.newViewers ?? null,
+            retentionPct: v.retentionPct ?? cv?.retentionPct ?? null,
+            trueVph: vphMap[vid]?.vph ?? null
+          };
+        });
+
+        const bestCtr = chStudio?.ctrPct || csvTotals?.ctrPct || 0;
         return {
           ...live,
           summary: {
             ...live.summary,
-            ctr: chStudio && chStudio.ctrPct > 0 ? `${chStudio.ctrPct.toFixed(1)}%` : live.summary.ctr,
-            impressions: chStudio?.impressions ?? null,
-            ctrSource: chStudio && chStudio.ctrPct > 0 ? 'Studio Sync' : 'API Limit'
+            ctr: bestCtr > 0 ? `${bestCtr.toFixed(1)}%` : live.summary.ctr,
+            impressions: chStudio?.impressions ?? csvTotals?.impressions ?? null,
+            returningViewers: csvTotals?.returningViewers ?? null,
+            newViewers: csvTotals?.newViewers ?? null,
+            ctrSource: chStudio?.ctrPct ? 'Studio Sync' : csvTotals?.ctrPct ? 'Studio CSV' : 'API Limit'
           },
-          videos: (live.videos || []).map((v) => {
-            const sm = studioMap[v.videoId || v.id];
-            return {
-              ...v,
-              ctr: sm && sm.ctrPct > 0 ? `${sm.ctrPct.toFixed(1)}%` : v.ctr,
-              impressions: sm?.impressions ?? null,
-              trueVph: vphMap[v.videoId || v.id]?.vph ?? null
-            };
-          })
+          videos: mergedVideos,
+          launchRanking: computeLaunchRanking(mergedVideos),
+          growthQuadrants: analyzeGrowthQuadrants(mergedVideos),
+          bestPublishTimes: computeBestPublishTimes(mergedVideos)
         };
       },
       {
@@ -3090,6 +3285,10 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
         summary: {},
         daily: [],
         videos: [],
+        formatSplit: [],
+        launchRanking: null,
+        growthQuadrants: null,
+        bestPublishTimes: null,
         trafficSources: [],
         geographies: [],
         devices: []

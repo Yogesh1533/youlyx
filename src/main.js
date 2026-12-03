@@ -26,6 +26,7 @@ import {
   exportNichePack,
   importNichePack,
   runLocalShortsClip,
+  importYouTubeStudioCsv,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -1523,6 +1524,22 @@ function bindEvents() {
         renderCanvas();
       };
       reader.readAsDataURL(e.target.files[0]);
+      return;
+    }
+    if (e.target.id === 'yx-studio-csv-file' && e.target.files?.[0]) {
+      try {
+        const csvText = await e.target.files[0].text();
+        const res = await importYouTubeStudioCsv(csvText);
+        if (res.ok) {
+          AppState.analyticsData = null;
+          await ensureAnalyticsLoaded(AnalyticsAdapter.activeRange || '28d');
+          showToast(`Imported ${res.importedCount} videos from YouTube Studio CSV`);
+        } else {
+          showToast(res.error || 'Could not parse YouTube Studio CSV');
+        }
+      } catch {
+        showToast('Failed to read CSV file');
+      }
       return;
     }
     if (e.target.id === 'yx-niche-pack-file' && e.target.files?.[0]) {

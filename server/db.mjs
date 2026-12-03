@@ -290,6 +290,26 @@ db.exec(`
     model TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS studio_csv_videos (
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    views INTEGER NOT NULL DEFAULT 0,
+    watch_hours REAL NOT NULL DEFAULT 0,
+    subscribers INTEGER NOT NULL DEFAULT 0,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    ctr_pct REAL NOT NULL DEFAULT 0,
+    avg_view_pct REAL NOT NULL DEFAULT 0,
+    avg_view_duration_sec INTEGER NOT NULL DEFAULT 0,
+    returning_viewers INTEGER NOT NULL DEFAULT 0,
+    new_viewers INTEGER NOT NULL DEFAULT 0,
+    revenue REAL NOT NULL DEFAULT 0,
+    imported_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, video_id)
+  );
 `);
 
 export function currentUtcDay() {
@@ -1782,4 +1802,138 @@ export function importNichePackProfileAndKeywords(channelId, pack = {}) {
     keywordsImported,
     competitorHandles
   };
+}
+
+// 18. ZERO-FRICTION YOUTUBE STUDIO CSV IMPORTS (Works with or without OAuth)
+export function saveStudioCsvImport(channelId = '__csv__', videos = [], totals = null) {
+  const scopeId = String(channelId || '__csv__');
+  const nowIso = new Date().toISOString();
+  const stmt = db.prepare(
+    `INSERT INTO studio_csv_videos (
+       channel_id, video_id, title, published_at, duration_seconds,
+       views, watch_hours, subscribers, impressions, ctr_pct,
+       avg_view_pct, avg_view_duration_sec, returning_viewers, new_viewers,
+       revenue, imported_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel_id, video_id) DO UPDATE SET
+       title = excluded.title,
+       published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE studio_csv_videos.published_at END,
+       duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE studio_csv_videos.duration_seconds END,
+       views = excluded.views,
+       watch_hours = excluded.watch_hours,
+       subscribers = excluded.subscribers,
+       impressions = excluded.impressions,
+       ctr_pct = excluded.ctr_pct,
+       avg_view_pct = excluded.avg_view_pct,
+       avg_view_duration_sec = excluded.avg_view_duration_sec,
+       returning_viewers = excluded.returning_viewers,
+       new_viewers = excluded.new_viewers,
+       revenue = excluded.revenue,
+       imported_at = excluded.imported_at`
+  );
+
+  const studioMetricRows = [];
+  let count = 0;
+
+  for (const v of Array.isArray(videos) ? videos : []) {
+    const vid = String(v.videoId || '').trim();
+    if (!vid) continue;
+    stmt.run(
+      scopeId,
+      vid,
+      String(v.title || ''),
+      String(v.publishedAt || ''),
+      Number(v.durationSeconds || 0),
+      Number(v.views || 0),
+      Number(v.watchHours || 0),
+      Number(v.subscribers || 0),
+      Number(v.impressions || 0),
+      Number(v.ctrPct || 0),
+      Number(v.avgViewPct || 0),
+      Number(v.avgViewDurationSec || 0),
+      Number(v.returningViewers || 0),
+      Number(v.newViewers || 0),
+      Number(v.revenue || 0),
+      nowIso
+    );
+    count += 1;
+    if (Number(v.impressions) > 0 || Number(v.ctrPct) > 0) {
+      studioMetricRows.push({
+        videoId: vid,
+        impressions: Number(v.impressions || 0),
+        ctrPct: Number(v.ctrPct || 0),
+        avgViewDurationSec: Number(v.avgViewDurationSec || 0),
+        sourcePage: 'studio-csv'
+      });
+    }
+  }
+
+  if (totals && (Number(totals.impressions) > 0 || Number(totals.ctrPct) > 0)) {
+    studioMetricRows.push({
+      videoId: '__channel__',
+      impressions: Number(totals.impressions || 0),
+      ctrPct: Number(totals.ctrPct || 0),
+      avgViewDurationSec: Number(totals.avgViewDurationSec || 0),
+      sourcePage: 'studio-csv'
+    });
+  }
+
+  if (studioMetricRows.length > 0) {
+    upsertStudioMetrics(scopeId, studioMetricRows);
+  }
+  if (totals) {
+    setConfig(`studio_csv_totals:${scopeId}`, JSON.stringify({ ...totals, importedAt: nowIso }));
+  }
+
+  return count;
+}
+
+export function listStudioCsvVideos(channelId = '__csv__') {
+  const scopeId = String(channelId || '__csv__');
+  let rows = db
+    .prepare('SELECT * FROM studio_csv_videos WHERE channel_id = ? ORDER BY views DESC')
+    .all(scopeId);
+  if (rows.length === 0 && scopeId !== '__csv__') {
+    rows = db
+      .prepare("SELECT * FROM studio_csv_videos WHERE channel_id = '__csv__' ORDER BY views DESC")
+      .all();
+  }
+  return rows.map((r) => ({
+    id: r.video_id,
+    videoId: r.video_id,
+    title: r.title,
+    publishedAtIso: r.published_at,
+    publishedAt: r.published_at ? r.published_at.slice(0, 10) : '',
+    durationSeconds: Number(r.duration_seconds || 0),
+    format: Number(r.duration_seconds) > 0 && Number(r.duration_seconds) <= 180 ? 'Shorts' : 'Long-form',
+    views: Number(r.views || 0),
+    viewsNum: Number(r.views || 0),
+    watchHours: Number(r.watch_hours || 0),
+    watchTimeHours: Number(r.watch_hours || 0),
+    subsGained: Number(r.subscribers || 0),
+    subscribers: Number(r.subscribers || 0),
+    impressions: Number(r.impressions || 0),
+    ctrPct: Number(r.ctr_pct || 0),
+    ctr: Number(r.ctr_pct || 0) > 0 ? `${Number(r.ctr_pct).toFixed(1)}%` : 'Not available via API',
+    retentionPct: Number(r.avg_view_pct || 0) || null,
+    avgViewPct: Number(r.avg_view_pct || 0),
+    avgViewDurationSec: Number(r.avg_view_duration_sec || 0),
+    returningViewers: Number(r.returning_viewers || 0),
+    newViewers: Number(r.new_viewers || 0),
+    revenue: Number(r.revenue || 0),
+    thumbnailUrl: `https://i.ytimg.com/vi/${r.video_id}/mqdefault.jpg`,
+    importedAt: r.imported_at
+  }));
+}
+
+export function getStudioCsvTotals(channelId = '__csv__') {
+  const raw =
+    getConfig(`studio_csv_totals:${String(channelId || '__csv__')}`, '') ||
+    getConfig('studio_csv_totals:__csv__', '');
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }

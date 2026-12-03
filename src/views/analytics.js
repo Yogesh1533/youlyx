@@ -374,11 +374,18 @@ export function renderChannelAnalyticsView(data) {
         <header class="yx-page-header">
           <div>
             <h1 class="yx-page-title">Channel Analytics</h1>
-            <p class="yx-page-sub">Live performance metrics from YouTube Analytics API.</p>
+            <p class="yx-page-sub">Connect Google OAuth or import a YouTube Studio CSV for instant growth diagnosis (no GCP setup needed).</p>
+          </div>
+          <div class="yx-header-meta">
+            <label class="yx-btn-primary" style="cursor:pointer;display:inline-flex;align-items:center">
+              Import Studio CSV
+              <input type="file" id="yx-studio-csv-file" accept=".csv,text/csv" hidden />
+            </label>
           </div>
         </header>
         ${EmptyState({
-          line: 'Connect a YouTube channel in Settings.',
+          line: 'No live channel or Studio CSV loaded yet.',
+          providerNote: 'Export "Table data.csv" from YouTube Studio -> Analytics -> Advanced Mode and drop it here for instant 4-Quadrant CTR × Retention insights, or connect OAuth in Settings.',
           actionLabel: 'Open Settings',
           actionId: 'go-settings'
         })}
@@ -427,7 +434,14 @@ export function renderChannelAnalyticsView(data) {
           <td><strong>${sanitizeText(safeLocale(v.views))}</strong></td>
           <td>${sanitizeText(safeFixed(v.watchHours, 1, '0.0'))}h</td>
           <td>${sanitizeText(v.avd || '00:00')}</td>
-          <td><span class="yx-text-muted">Not available via API</span></td>
+          <td>${
+            v.ctr && !String(v.ctr).includes('Not available')
+              ? VerdictBadge({
+                  status: parseFloat(String(v.ctr)) >= 5 ? 'good' : 'fix',
+                  text: String(v.ctr)
+                })
+              : `<span class="yx-text-muted">Sync via Extension / CSV</span>`
+          }</td>
           <td>
             <button
               type="button"
@@ -464,34 +478,234 @@ export function renderChannelAnalyticsView(data) {
       ? `Channel median: ${safeLocale(data.channelMedianViews)} views`
       : 'Live per-video outlier scores';
 
+  const formatSplit = Array.isArray(data.formatSplit) ? data.formatSplit : [];
+  const launchRanking = data.launchRanking || null;
+  const growthQuadrants = data.growthQuadrants || null;
+  const bestPublishTimes = data.bestPublishTimes || null;
+
+  const topActionHtml = growthQuadrants?.topAction
+    ? `
+      <section class="yx-card" style="border-color:var(--yx-accent)" aria-label="Top Growth Action">
+        <div class="yx-card-top">
+          <span class="yx-eyebrow">NEXT HIGHEST-ROI GROWTH MOVE</span>
+          ${VerdictBadge({ status: 'good', text: growthQuadrants.topAction.verdict })}
+        </div>
+        <h2 class="yx-section-title" style="margin:6px 0">${sanitizeText(growthQuadrants.topAction.headline)}</h2>
+        <p class="yx-page-sub" style="margin:0 0 12px">${sanitizeText(growthQuadrants.topAction.detail)}</p>
+        <div class="yx-row-actions">
+          ${
+            growthQuadrants.topAction.videoId
+              ? `<button type="button" class="yx-btn-primary" data-action="inspect-video-seo" data-payload="${sanitizeText(growthQuadrants.topAction.videoId)}">Fix Video Now</button>`
+              : ''
+          }
+          <button type="button" class="yx-btn-ghost" data-action="go-route" data-payload="thumbnails">Open Packaging Lab</button>
+        </div>
+      </section>
+    `
+    : '';
+
+  const launchAndFormatHtml =
+    launchRanking || formatSplit.length > 0
+      ? `
+        <section class="yx-grid-2" aria-label="Launch Ranking and Format Split">
+          ${
+            launchRanking
+              ? Card({
+                  eyebrow: 'LATEST UPLOAD · 1 OF 10 LAUNCH RANKING',
+                  metric: `#${launchRanking.rank} of ${launchRanking.ofCount}`,
+                  verdict: { status: launchRanking.status, text: `${launchRanking.verdictText} (${launchRanking.ratioVsMedian}×)` },
+                  title: launchRanking.title,
+                  bodyHtml: `<p class="yx-text-muted" style="margin:6px 0 0">${sanitizeText(launchRanking.summary)}</p>`
+                })
+              : ''
+          }
+          ${
+            formatSplit.length > 0
+              ? `
+                <div class="yx-card">
+                  <div class="yx-card-top">
+                    <span class="yx-eyebrow">SHORTS VS LONG-FORM SPLIT</span>
+                    ${VerdictBadge({ status: 'good', text: `${formatSplit.length} Formats` })}
+                  </div>
+                  <div class="yx-bar-stack" style="margin-top:10px">
+                    ${formatSplit
+                      .map(
+                        (f) => `
+                        <div class="yx-bar-row">
+                          <div class="yx-bar-meta">
+                            <strong>${sanitizeText(f.label)}</strong>
+                            <span>${AnalyticsAdapter.formatCompact(f.views)} views (${f.sharePct}%) · AVD ${sanitizeText(f.avdFormatted)} · ${f.retentionPct}% ret · +${safeLocale(f.subsGained, '0')} subs</span>
+                          </div>
+                          <div class="yx-progress-track">
+                            <div class="yx-progress-fill" style="width:${Math.min(100, Number(f.sharePct) || 0)}%"></div>
+                          </div>
+                        </div>
+                      `
+                      )
+                      .join('')}
+                  </div>
+                </div>
+              `
+              : ''
+          }
+        </section>
+      `
+      : '';
+
+  const quadrantsHtml =
+    growthQuadrants &&
+    (growthQuadrants.quadrants.hiddenGems.length > 0 ||
+      growthQuadrants.quadrants.winners.length > 0 ||
+      growthQuadrants.quadrants.hookFixes.length > 0)
+      ? `
+        <section aria-label="4-Quadrant Growth Diagnosis">
+          <div class="yx-section-head">
+            <h2 class="yx-section-title">4-Quadrant Growth Diagnosis</h2>
+            <span class="yx-text-muted">
+              ${
+                growthQuadrants.hasCtrData
+                  ? `Median CTR: ${growthQuadrants.medianCtr}% · Median Retention: ${growthQuadrants.medianRetention}%`
+                  : `Median Retention: ${growthQuadrants.medianRetention ?? '—'}% · Import Studio CSV or sync Extension for CTR quadrants`
+              }
+            </span>
+          </div>
+          <div class="yx-grid-3">
+            <div class="yx-card">
+              <div class="yx-card-top">
+                <span class="yx-eyebrow">HIDDEN GEMS (FIX PACKAGING)</span>
+                ${VerdictBadge({ status: 'fix', text: `${growthQuadrants.quadrants.hiddenGems.length} Videos` })}
+              </div>
+              <p class="yx-text-muted" style="margin:4px 0 10px">High retention, low clicks — easiest wins via new Title &amp; Thumbnail.</p>
+              <ul class="yx-clean-list">
+                ${
+                  growthQuadrants.quadrants.hiddenGems
+                    .slice(0, 3)
+                    .map(
+                      (v) => `
+                      <li>
+                        <strong>${sanitizeText(v.title.slice(0, 46))}${v.title.length > 46 ? '…' : ''}</strong>
+                        <span class="yx-text-muted">${v.retentionPct}% ret${v.ctrPct > 0 ? ` · ${v.ctrPct}% CTR` : ''}</span>
+                      </li>
+                    `
+                    )
+                    .join('') || '<li><span class="yx-text-muted">None detected in this range.</span></li>'
+                }
+              </ul>
+            </div>
+            <div class="yx-card">
+              <div class="yx-card-top">
+                <span class="yx-eyebrow">WINNERS (REPEAT TOPIC)</span>
+                ${VerdictBadge({ status: 'good', text: `${growthQuadrants.quadrants.winners.length} Videos` })}
+              </div>
+              <p class="yx-text-muted" style="margin:4px 0 10px">High clicks + high retention — build sequels &amp; deeper follow-ups.</p>
+              <ul class="yx-clean-list">
+                ${
+                  growthQuadrants.quadrants.winners
+                    .slice(0, 3)
+                    .map(
+                      (v) => `
+                      <li>
+                        <strong>${sanitizeText(v.title.slice(0, 46))}${v.title.length > 46 ? '…' : ''}</strong>
+                        <span class="yx-text-muted">${AnalyticsAdapter.formatCompact(v.views)} views · ${v.retentionPct}% ret</span>
+                      </li>
+                    `
+                    )
+                    .join('') || '<li><span class="yx-text-muted">None detected yet.</span></li>'
+                }
+              </ul>
+            </div>
+            <div class="yx-card">
+              <div class="yx-card-top">
+                <span class="yx-eyebrow">HOOK FIXES (TIGHTEN FIRST 30S)</span>
+                ${VerdictBadge({ status: 'problem', text: `${growthQuadrants.quadrants.hookFixes.length} Videos` })}
+              </div>
+              <p class="yx-text-muted" style="margin:4px 0 10px">People clicked, then left early — inspect drop-off timestamps.</p>
+              <ul class="yx-clean-list">
+                ${
+                  growthQuadrants.quadrants.hookFixes
+                    .slice(0, 3)
+                    .map(
+                      (v) => `
+                      <li>
+                        <strong>${sanitizeText(v.title.slice(0, 46))}${v.title.length > 46 ? '…' : ''}</strong>
+                        <span class="yx-text-muted">${v.retentionPct}% ret${v.ctrPct > 0 ? ` · ${v.ctrPct}% CTR` : ''}</span>
+                      </li>
+                    `
+                    )
+                    .join('') || '<li><span class="yx-text-muted">No hook-drop traps detected.</span></li>'
+                }
+              </ul>
+            </div>
+          </div>
+        </section>
+      `
+      : '';
+
+  const bestTimesHtml = bestPublishTimes?.ready
+    ? `
+      <div class="yx-card">
+        <div class="yx-card-top">
+          <span class="yx-eyebrow">BEST TIME TO POST (YOUR REAL UPLOAD HISTORY)</span>
+          ${VerdictBadge({ status: 'good', text: `${bestPublishTimes.sampleSize} Uploads Analyzed` })}
+        </div>
+        <div class="yx-grid-2" style="gap:10px;margin-top:10px">
+          ${bestPublishTimes.topSlots
+            .map(
+              (slot) => `
+              <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--yx-border);background:var(--yx-elevated)">
+                <strong>${sanitizeText(slot.slot)}</strong>
+                <div class="yx-text-muted">${slot.avgMultiplier}× vs channel median · avg ${AnalyticsAdapter.formatCompact(slot.avgViews)} views (${slot.uploads} uploads)</div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+    `
+    : '';
+
   return `
     <div class="yx-view-stack">
       <header class="yx-page-header">
         <div>
           <h1 class="yx-page-title">Channel Analytics</h1>
-          <p class="yx-page-sub">${sanitizeText(ch.title || 'Connected Channel')} · ${sanitizeText(data.rangeLabel || 'Last 28 Days')}</p>
+          <p class="yx-page-sub">${sanitizeText(ch.title || 'Connected Channel')} · ${sanitizeText(data.rangeLabel || 'Last 28 Days')}${s.ctrSource ? ` · CTR: ${sanitizeText(s.ctrSource)}` : ''}</p>
         </div>
-        <div class="yx-header-meta">
+        <div class="yx-header-meta" style="flex-wrap:wrap;gap:8px">
           ${renderRangeSelector(data.range)}
+          <label class="yx-btn-ghost yx-btn-sm" style="cursor:pointer;display:inline-flex;align-items:center">
+            Import Studio CSV
+            <input type="file" id="yx-studio-csv-file" accept=".csv,text/csv" hidden />
+          </label>
+          <a
+            class="yx-btn-ghost yx-btn-sm"
+            href="/api/analytics/export?range=${sanitizeText(data.range || '28d')}"
+            download="youlyx-analytics-${sanitizeText(data.range || '28d')}.csv"
+            style="text-decoration:none;display:inline-flex;align-items:center"
+          >
+            Export CSV
+          </a>
         </div>
       </header>
+
+      ${topActionHtml}
 
       <section aria-label="Core Channel KPIs" class="yx-grid-3">
         ${Card({
           eyebrow: `VIEWS (${(data.range || '28d').toUpperCase()})`,
           iconName: 'eye',
           metric: AnalyticsAdapter.formatCompact(s.views),
-          verdict: { status: 'good', text: 'Live' },
+          verdict: { status: 'good', text: data.csvOnly ? 'Studio CSV' : 'Live' },
           sparkline: { points: viewsSpark, status: 'good' },
-          title: `${safeLocale(s.views, '0')} total views in period.`
+          title: `${safeLocale(s.views, '0')} total views in period${s.returningViewers ? ` · ${safeLocale(s.returningViewers)} returning viewers` : ''}.`
         })}
         ${Card({
-          eyebrow: 'WATCH TIME (HRS)',
+          eyebrow: 'WATCH TIME & CTR',
           iconName: 'clock',
           metric: s.watchHours !== null && s.watchHours !== undefined ? `${safeFixed(s.watchHours, 1)}h` : 'No data yet',
-          verdict: { status: 'good', text: `AVD ${s.avdFormatted || '00:00'}` },
+          verdict: { status: 'good', text: s.ctr && !String(s.ctr).includes('Not available') ? `CTR ${s.ctr}` : `AVD ${s.avdFormatted || '00:00'}` },
           sparkline: { points: watchSpark, status: 'good' },
-          title: `Average view duration: ${sanitizeText(s.avdFormatted || 'No data yet')}.`
+          title: `Avg duration: ${sanitizeText(s.avdFormatted || '00:00')}${s.impressions ? ` · ${AnalyticsAdapter.formatCompact(s.impressions)} impressions` : ''}.`
         })}
         ${Card({
           eyebrow: 'NET SUBSCRIBERS',
@@ -500,11 +714,15 @@ export function renderChannelAnalyticsView(data) {
             s.subscribersNet !== null && s.subscribersNet !== undefined
               ? `${Number(s.subscribersNet) >= 0 ? '+' : ''}${safeLocale(s.subscribersNet)}`
               : 'No data yet',
-          verdict: { status: Number(s.subscribersNet) >= 0 ? 'good' : 'problem', text: 'Net Subs' },
+          verdict: { status: Number(s.subscribersNet) >= 0 ? 'good' : 'problem', text: s.cardClickRate ? `Card CTR ${s.cardClickRate}%` : 'Net Subs' },
           sparkline: { points: subsSpark, status: 'good' },
           title: `+${safeLocale(s.subscribersGained, '0')} gained · -${safeLocale(s.subscribersLost, '0')} lost.`
         })}
       </section>
+
+      ${launchAndFormatHtml}
+      ${quadrantsHtml}
+      ${bestTimesHtml}
 
       ${renderVideoInspectPanel(inspected, inspectedMeta)}
 

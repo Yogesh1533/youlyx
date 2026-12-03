@@ -216,4 +216,37 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
   assert.equal(chHistRes.status, 200);
   const coachHistRes = await fetch(`${baseUrl}/api/coach/history`);
   assert.equal(coachHistRes.status, 200);
+
+  // Step 1 Analytics Upgrade: Zero-OAuth Studio CSV Import -> Analytics & Export CSV
+  const csvSample = [
+    'Content,Video title,Video publish time,Duration,Views,Watch time (hours),Subscribers,Impressions,Impressions click-through rate (%),Average percentage viewed (%),Average view duration,Returning viewers,New viewers',
+    'Total,,,,22000,800,300,250000,5.5,52.0,0:04:00,5000,9000',
+    'csv_v1,Great Retention Hidden Gem,2026-11-25T14:00:00Z,500,4000,200,80,90000,2.8,65.0,0:05:25,1100,1500',
+    'csv_v2,Viral Winner Video,2026-11-29T14:00:00Z,600,18000,600,220,160000,7.9,61.0,0:06:05,3900,7500'
+  ].join('\n');
+
+  const csvImportRes = await fetch(`${baseUrl}/api/analytics/import-csv`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ csvText: csvSample })
+  });
+  assert.equal(csvImportRes.status, 200);
+  const csvImportJson = await csvImportRes.json();
+  assert.equal(csvImportJson.ok, true);
+  assert.equal(csvImportJson.importedCount, 2);
+  assert.equal(csvImportJson.growthQuadrants.topAction.videoId, 'csv_v1');
+
+  const csvAnalyticsRes = await fetch(`${baseUrl}/api/youtube/analytics?range=28d`);
+  assert.equal(csvAnalyticsRes.status, 200);
+  const csvAnalyticsJson = await csvAnalyticsRes.json();
+  assert.equal(csvAnalyticsJson.connected, true);
+  assert.equal(csvAnalyticsJson.mode, 'Studio CSV');
+  assert.equal(csvAnalyticsJson.launchRanking.videoId, 'csv_v2');
+  assert.equal(csvAnalyticsJson.launchRanking.rank, 1);
+
+  const exportRes = await fetch(`${baseUrl}/api/analytics/export?range=28d`);
+  assert.equal(exportRes.status, 200);
+  const exportCsv = await exportRes.text();
+  assert.ok(exportCsv.includes('Growth Quadrant'));
+  assert.ok(exportCsv.includes('hidden-gem'));
 });

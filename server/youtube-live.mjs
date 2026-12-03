@@ -609,6 +609,73 @@ export async function fetchLiveAnalyticsPayload(accessToken, range = '28d', reco
     devices = [];
   }
 
+  let formatSplit = [];
+  try {
+    const contentTypeReport = await queryAnalyticsReport(
+      accessToken,
+      {
+        startDate,
+        endDate,
+        metrics: 'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained',
+        dimensions: 'creatorContentType',
+        sort: '-views'
+      },
+      recordQuota,
+      `youtubeAnalytics.contentType (${range})`
+    );
+    const ctRows = contentTypeReport?.rows || [];
+    const ctTotalViews = ctRows.reduce((acc, r) => acc + Number(r[1] ?? 0), 0);
+    const ctLabels = {
+      VIDEO_ON_DEMAND: 'Long-form Videos',
+      SHORTS: 'YouTube Shorts',
+      LIVE_STREAM: 'Live Streams',
+      STORY: 'Stories'
+    };
+    if (ctTotalViews > 0) {
+      formatSplit = ctRows.map((r) => {
+        const type = String(r[0] || 'OTHER');
+        const views = Number(r[1] ?? 0);
+        const watchMins = Number(r[2] ?? 0);
+        const avdSec = Math.round(Number(r[3] ?? 0));
+        const retentionPct = Number(Number(r[4] ?? 0).toFixed(1));
+        const subsGained = Number(r[5] ?? 0);
+        return {
+          type,
+          label: ctLabels[type] || type.replaceAll('_', ' '),
+          views,
+          sharePct: Math.max(1, Math.round((views / ctTotalViews) * 100)),
+          watchHours: Number((watchMins / 60).toFixed(1)),
+          avdSec,
+          avdFormatted: formatDurationSeconds(avdSec),
+          retentionPct,
+          subsGained
+        };
+      });
+    }
+  } catch {
+    formatSplit = [];
+  }
+
+  let cardClickRate = null;
+  try {
+    const cardReport = await queryAnalyticsReport(
+      accessToken,
+      {
+        startDate,
+        endDate,
+        metrics: 'cardClickRate'
+      },
+      recordQuota,
+      `youtubeAnalytics.cardCtr (${range})`
+    );
+    const cVal = Number(cardReport?.rows?.[0]?.[0]);
+    if (Number.isFinite(cVal) && cVal > 0) {
+      cardClickRate = Number((cVal * 100).toFixed(2));
+    }
+  } catch {
+    cardClickRate = null;
+  }
+
   const avgAvdSec = totalViews > 0 ? Math.round(weightedAvd / totalViews) : 0;
   const avgRetentionPct = totalViews > 0 ? Number((weightedRetPct / totalViews).toFixed(1)) : null;
   const watchTimeHours = Number((totalWatchMins / 60).toFixed(1));
@@ -655,6 +722,7 @@ export async function fetchLiveAnalyticsPayload(accessToken, range = '28d', reco
       durationSeconds: v.durationSeconds,
       publishedAgo: v.publishedAgo,
       publishedAt: v.publishedAgo,
+      publishedAtIso: v.publishedAt,
       gradient: v.gradient,
       views: viewsCount,
       viewsNum: viewsCount,
@@ -737,8 +805,10 @@ export async function fetchLiveAnalyticsPayload(accessToken, range = '28d', reco
       blendedRpm: rpm ?? 0,
       playbackCpm: 0,
       monetizedPlaybacks: 0,
-      revenueAvailable
+      revenueAvailable,
+      cardClickRate
     },
+    formatSplit,
     daily,
     trends: {
       labels,
