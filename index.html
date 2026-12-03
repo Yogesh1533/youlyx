@@ -1,94 +1,98 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <title>Youlyx — AI &amp; Tech Creator Growth Suite</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/src/style.css" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' i.ytimg.com yt3.ggpht.com data:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'self'"
+    />
+    <title>Youlyx — YouTube &amp; Social Creator Intelligence</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23ff4d2e'/%3E%3Cpath d='M12 10l10 6-10 6V10z' fill='%23fff'/%3E%3C/svg%3E"
+    />
   </head>
   <body>
-    <div class="yx-shell">
-      <!-- Left Grouped Sidebar (Information Architecture Section 2) -->
-      <aside class="yx-sidebar" aria-label="Youlyx Navigation">
-        <div class="yx-brand">
-          <div class="yx-brand-mark" aria-hidden="true">Y</div>
-          <div>
-            <div class="yx-brand-name">Youlyx</div>
-            <div class="yx-brand-channel">@creatorlab · AI/Tech</div>
+    <div id="app" class="yx-shell">
+      <aside class="yx-sidebar" id="yx-sidebar" aria-label="Primary Navigation">
+        <div class="yx-brand" id="yx-sidebar-profile">
+          <div class="yx-channel-avatar" aria-hidden="true">
+            <span class="yx-channel-avatar-fallback">YX</span>
+          </div>
+          <div class="yx-brand-text">
+            <span class="yx-brand-name" id="yx-sidebar-channel-name">Youlyx</span>
+            <span class="yx-brand-tag" id="yx-sidebar-channel-handle">Live Workspace</span>
           </div>
         </div>
 
-        <nav class="yx-nav" id="yx-sidebar-nav" aria-label="Primary Sections"></nav>
-
-        <div class="yx-sidebar-footer">
-          <div class="yx-vph-pill" title="Real-time Views Per Hour">
-            <span class="yx-live-dot"></span>
-            <strong id="yx-sidebar-vph">418 VPH</strong>
-            <span class="yx-badge yx-badge-good">+38%</span>
-          </div>
-        </div>
+        <nav class="yx-nav" id="yx-nav"></nav>
       </aside>
 
-      <div class="yx-nav-backdrop" id="yx-nav-backdrop" hidden></div>
-
-      <!-- Main Column -->
-      <div class="yx-main-col">
-        <!-- Clean Top Bar: Current View Title, Cmd+K Trigger, Demo Mode Badge/Toggle, Theme Toggle -->
+      <div class="yx-main-wrap">
         <header class="yx-topbar">
           <div class="yx-topbar-left">
-            <button type="button" class="yx-btn-icon yx-hamburger-btn" id="yx-menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
-              <span id="yx-menu-icon" aria-hidden="true"></span>
-            </button>
-            <div class="yx-view-heading">
-              <span id="yx-view-icon" class="yx-view-icon" aria-hidden="true"></span>
-              <h1 class="yx-view-title" id="yx-view-title">Settings &amp; Providers</h1>
+            <button
+              type="button"
+              class="yx-icon-btn yx-mobile-menu"
+              id="yx-mobile-menu"
+              aria-label="Toggle Navigation"
+            ></button>
+            <div class="yx-breadcrumb" id="yx-breadcrumb">
+              <span class="yx-breadcrumb-group">Today</span>
+              <span class="yx-breadcrumb-sep">/</span>
+              <span class="yx-breadcrumb-page">Daily Growth Command Center</span>
             </div>
-            <span id="yx-provider-badge" class="yx-badge yx-badge-fix">Demo Mode Active</span>
           </div>
 
           <div class="yx-topbar-right">
-            <button type="button" class="yx-cmd-trigger" id="yx-cmd-btn" aria-label="Open Command Palette">
-              <span id="yx-cmd-icon" aria-hidden="true"></span>
-              <span class="yx-cmd-trigger-label">Jump to tool or video…</span>
-              <kbd>⌘K</kbd>
+            <button
+              type="button"
+              class="yx-cmd-trigger"
+              id="yx-cmd-trigger"
+              aria-label="Open Command Palette"
+            >
+              <span class="yx-cmd-trigger-icon" id="yx-cmd-icon"></span>
+              <span class="yx-cmd-trigger-text">Jump to tool or ask AI Coach...</span>
+              <kbd class="yx-kbd">⌘K</kbd>
             </button>
 
-            <label class="yx-toggle-pill" title="Toggle Demo Mode fallback data">
-              <input type="checkbox" id="yx-demo-toggle" checked />
-              <span>Demo Mode</span>
-            </label>
-
-            <button type="button" class="yx-btn-icon" id="yx-theme-toggle" aria-label="Toggle Dark and Light theme" title="Toggle theme">
-              <span id="yx-theme-icon" aria-hidden="true"></span>
-            </button>
+            <button
+              type="button"
+              class="yx-icon-btn"
+              id="yx-theme-toggle"
+              aria-label="Toggle Dark and Light Mode"
+              title="Toggle theme"
+            ></button>
           </div>
         </header>
 
-        <!-- Dynamic View Mount -->
-        <main class="yx-stage" id="yx-stage" tabindex="-1"></main>
+        <main class="yx-canvas" id="yx-canvas" tabindex="-1"></main>
       </div>
     </div>
 
-    <!-- Command Palette (Cmd+K) Native Modal Dialog -->
-    <dialog id="yx-cmd-dialog" closedby="any" aria-label="Youlyx Command Palette">
-      <div class="yx-cmd-box">
-        <div class="yx-cmd-search-row">
+    <!-- Cmd+K Command Palette Modal -->
+    <div class="yx-modal-backdrop" id="yx-cmd-backdrop" hidden>
+      <div
+        class="yx-cmd-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="yx-cmd-label"
+      >
+        <div class="yx-cmd-input-row">
+          <span class="yx-cmd-search-icon" id="yx-cmd-modal-icon"></span>
           <input
-            type="search"
+            type="text"
             id="yx-cmd-input"
             class="yx-cmd-input"
-            placeholder="Type a tool, video title, or command (Esc to close)…"
+            placeholder="Type a page name (Outliers, Titles, Thumbnails, SEO, Comments...)"
             autocomplete="off"
-            autofocus
           />
+          <kbd class="yx-kbd">ESC</kbd>
         </div>
-        <div class="yx-cmd-results" id="yx-cmd-results" role="listbox" aria-label="Matching commands"></div>
+        <div class="yx-cmd-results" id="yx-cmd-results" role="listbox" aria-label="Command palette results"></div>
       </div>
-    </dialog>
+    </div>
 
     <script type="module" src="/src/main.js"></script>
   </body>

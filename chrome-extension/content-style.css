@@ -1,66 +1,61 @@
-.yx-ext-card {
-  background: #090d16;
-  color: #f8fafc;
-  border: 1px solid #38bdf8;
-  border-radius: 12px;
-  padding: 16px;
-  margin-bottom: 16px;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  font-size: 15px;
-}
-
-.yx-ext-header {
-  display: flex;
+.youlyx-ext-bar {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.yx-ext-brand {
-  font-size: 16px;
-  font-weight: 800;
-  color: #38bdf8;
-}
-
-.yx-ext-pill {
-  background: rgba(16, 185, 129, 0.2);
-  color: #34d399;
-  padding: 4px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 800;
-}
-
-.yx-ext-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 12px;
-}
-
-.yx-ext-stat {
-  background: #111827;
-  border-radius: 8px;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  font-size: 12px;
-  color: #94a3b8;
-}
-
-.yx-ext-stat strong {
-  font-size: 16px;
-  color: #f8fafc;
-}
-
-.yx-ext-btn {
-  width: 100%;
-  background: #38bdf8;
-  color: #090d16;
-  border: none;
-  border-radius: 8px;
-  padding: 10px 12px;
+  margin: 8px 0;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: #20232b;
+  color: #f3f4f6;
+  border: 1px solid #323744;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   font-size: 14px;
-  font-weight: 800;
+  line-height: 1.4;
+  z-index: 2147483640;
+}
+
+.youlyx-ext-brand {
+  font-weight: 700;
+  color: #a5b4fc;
+}
+
+.youlyx-ext-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.youlyx-ext-badge-good {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+}
+
+.youlyx-ext-badge-fix {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+}
+
+.youlyx-ext-badge-problem {
+  background: rgba(251, 113, 133, 0.16);
+  color: #fb7185;
+}
+
+.youlyx-ext-action {
+  margin-left: 4px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #323744;
+  background: #2a2e39;
+  color: #f3f4f6;
+  font-size: 13px;
+  font-weight: 600;
   cursor: pointer;
+}
+
+.youlyx-ext-action:hover {
+  border-color: #a5b4fc;
 }

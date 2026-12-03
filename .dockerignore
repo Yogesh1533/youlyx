@@ -1,0 +1,10 @@
+node_modules
+dist
+.git
+.env
+.env.*
+!.env.example
+server/.tokens.enc
+server/*.sqlite*
+.DS_Store
+*.log

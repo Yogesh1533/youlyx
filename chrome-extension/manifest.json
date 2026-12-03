@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Youlyx for YouTube — Creator Growth Overlay",
+  "name": "Youlyx for YouTube",
   "version": "1.0.0",
-  "description": "Real-time YouTube SEO score, VPH velocity, outlier multiplier badge, tag rank inspector, and AI Coach Side Panel.",
+  "description": "Local-first YouTube Outlier, Keyword Opportunity, and Side Panel assistant connected to your self-hosted Youlyx server.",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Open Youlyx AI Coach Side Panel",
+    "default_title": "Open Youlyx Side Panel",
     "default_icon": {
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",
@@ -29,7 +29,9 @@
     "tabs"
   ],
   "host_permissions": [
-    "https://*.youtube.com/*"
+    "https://www.youtube.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "content_scripts": [
     {

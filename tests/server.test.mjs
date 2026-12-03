@@ -1,0 +1,174 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForServer(baseUrl, getStderr, timeoutMs = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${baseUrl}/api/quota`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Server did not start in time. stderr: ${getStderr()}`);
+}
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'youlyx-srv-test-'));
+const port = await getFreePort();
+const baseUrl = `http://127.0.0.1:${port}`;
+let stderrBuf = '';
+
+const child = spawn(process.execPath, [path.join(rootDir, 'server/index.mjs')], {
+  cwd: rootDir,
+  env: {
+    ...process.env,
+    YOULYX_HOST: '127.0.0.1',
+    YOULYX_PORT: String(port),
+    YOULYX_WEB_ORIGIN: baseUrl,
+    YOULYX_DB_PATH: path.join(tmpDir, 'srv.sqlite'),
+    YOULYX_TOKEN_FILE: path.join(tmpDir, '.tokens.enc'),
+    YOULYX_TOKEN_ENCRYPTION_KEY: '11'.repeat(32),
+    YOULYX_EXT_TOKEN: '',
+    YOULYX_LLM_BASE_URL: '',
+    YOULYX_LLM_API_KEY: '',
+    YOULYX_LLM_MODEL: '',
+    YOULYX_VISION_MODEL: ''
+  },
+  stdio: ['ignore', 'pipe', 'pipe']
+});
+child.stderr?.on('data', (chunk) => {
+  stderrBuf += chunk.toString('utf8');
+});
+
+test.before(async () => {
+  await waitForServer(baseUrl, () => stderrBuf);
+});
+
+test.after(() => {
+  child.kill('SIGTERM');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('GET /api/providers/status and /api/settings/config return sanitized state', async () => {
+  const statusRes = await fetch(`${baseUrl}/api/providers/status`);
+  assert.equal(statusRes.status, 200);
+  const statusJson = await statusRes.json();
+  assert.equal(statusJson.providers.llm.configured, false);
+
+  const cfgRes = await fetch(`${baseUrl}/api/settings/config`);
+  assert.equal(cfgRes.status, 200);
+  const cfgJson = await cfgRes.json();
+  assert.equal(cfgJson.ok, true);
+  assert.ok(cfgJson.extension.token.length >= 32, 'auto-generates random pairing token');
+  assert.equal(cfgJson.llm.apiKey, undefined, 'never leaks raw API key');
+});
+
+test('POST /api/settings/llm configures local Ollama without API key and encrypts cloud API keys', async () => {
+  const localRes = await fetch(`${baseUrl}/api/settings/llm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({
+      provider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'llama3.1:8b',
+      visionModel: 'llava',
+      dailyCap: 150
+    })
+  });
+  assert.equal(localRes.status, 200);
+  const localJson = await localRes.json();
+  assert.equal(localJson.llm.configured, true);
+  assert.equal(localJson.llm.localEndpoint, true);
+  assert.equal(localJson.llm.apiKeyConfigured, false);
+
+  const cloudRes = await fetch(`${baseUrl}/api/settings/llm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({
+      provider: 'openai',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-test-secret-value-12345',
+      dailyCap: 100
+    })
+  });
+  assert.equal(cloudRes.status, 200);
+  const cloudJson = await cloudRes.json();
+  assert.equal(cloudJson.llm.configured, true);
+  assert.equal(cloudJson.llm.apiKeyConfigured, true);
+  assert.equal(cloudJson.llm.apiKey, undefined);
+});
+
+test('/api/ext enforces pairing token authentication and supports token rotation', async () => {
+  const unauthRes = await fetch(`${baseUrl}/api/ext`);
+  assert.equal(unauthRes.status, 401);
+
+  const cfgRes = await fetch(`${baseUrl}/api/settings/config`);
+  const { extension } = await cfgRes.json();
+  const initialToken = extension.token;
+
+  const okRes = await fetch(`${baseUrl}/api/ext`, {
+    headers: { 'X-Youlyx-Token': initialToken }
+  });
+  assert.equal(okRes.status, 200);
+  const okJson = await okRes.json();
+  assert.equal(okJson.ok, true);
+
+  const rotRes = await fetch(`${baseUrl}/api/settings/ext-token/regenerate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: '{}'
+  });
+  assert.equal(rotRes.status, 200);
+  const rotJson = await rotRes.json();
+  assert.notEqual(rotJson.token, initialToken);
+
+  const oldTokenRes = await fetch(`${baseUrl}/api/ext`, {
+    headers: { 'X-Youlyx-Token': initialToken }
+  });
+  assert.equal(oldTokenRes.status, 401);
+
+  const newTokenRes = await fetch(`${baseUrl}/api/ext`, {
+    headers: { 'X-Youlyx-Token': rotJson.token }
+  });
+  assert.equal(newTokenRes.status, 200);
+});
+
+test('security hardening blocks sensitive files, bad origins, and invalid OAuth state', async () => {
+  for (const blocked of ['/.env', '/package.json', '/server/index.mjs', '/src/main.js']) {
+    const res = await fetch(`${baseUrl}${blocked}`);
+    assert.equal(res.status, 404, `Expected 404 for ${blocked}`);
+  }
+
+  const badOriginRes = await fetch(`${baseUrl}/api/cache/clear`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    body: '{}'
+  });
+  assert.equal(badOriginRes.status, 403);
+
+  const badOauthRes = await fetch(`${baseUrl}/auth/callback?code=fake&state=invalid`);
+  assert.equal(badOauthRes.status, 400);
+});

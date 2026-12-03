@@ -121,6 +121,11 @@
 - [x] **Step 11: Read-Only Live Mode & Production Hardening** *(Completed & Verified — commits `bccb8ad`, `fdf580a`)*
   - Added read-only Google OAuth PKCE + `state` (`/auth/login`, `/auth/callback`), `HttpOnly` session cookie, AES-256-GCM token storage, 15-min cache, 10k daily quota meter (80% warning, zero `search.list`), and Live/Demo adapters for `Today`, `Channel Analytics`, `Subscribers`, `Earnings`, `Comments`, `Video SEO`, `Chapters`, and `Transcripts` (`bccb8ad`).
   - Hardened production serving (`vite build` -> `dist/` served by `server/index.mjs` on `127.0.0.1:4173`, blocking `/src`, `/package.json`, dotfiles, and traversal), server-authoritative Live vs Demo mode (ignoring client `mode=` query params), bottom-right `.yx-toast-region`, and plain `HTTP 400` OAuth callback error pages for invalid/missing `state` (`fdf580a`).
-- [ ] **What's Next (Optional Live Testing & Extension Loading)**
-  - Set `YOULYX_GOOGLE_CLIENT_ID`, `YOULYX_GOOGLE_CLIENT_SECRET`, and `YOULYX_TOKEN_ENCRYPTION_KEY` in `.env` (redirect `http://127.0.0.1:4173/auth/callback`), run `npm start`, and connect Google OAuth in Settings to test Live Mode against a real channel.
-  - Optionally configure `YOULYX_LLM_API_KEY` / `YOULYX_IMAGE_API_KEY` in `.env` and load `chrome-extension/` unpacked in Chrome.
+- [x] **Phase 1: Open-Source Foundation & Hygiene** *(Completed & Verified)*
+  - Removed all personal channel/niche hardcodes (`server/db.mjs`, `server/index.mjs`, `server/youtube-live.mjs`); generalized Trending & Channel Profiles to support any ISO region code and all standard YouTube categories.
+  - Replaced hardcoded extension token with per-install pairing token (`GET /api/settings/config`, `POST /api/settings/ext-token/regenerate`) and unified `extension/` + `chrome-extension/` into a single MV3 Chrome Extension with Side Panel pairing.
+  - Added runtime BYO LLM & Vision Provider configuration UI in Settings (`POST /api/settings/llm`) with 1-click presets (`Ollama`, `LM Studio`, `OpenAI`, `OpenRouter`, `Gemini`), AES-256-GCM encrypted key storage in SQLite, and local-endpoint support without API keys.
+  - Removed 9 unused duplicate view files in `src/views/`, fixed `scripts/dev.mjs` API port alignment (`4174`), and added `server/*.sqlite*` to `.gitignore`.
+  - Added `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`, updated `README.md`, and added `npm test` (`node --test`) automated test suite.
+- [ ] **Phase 2 (Next): Open-Source Differentiators**
+  - Built-in local MCP server (`youlyx-mcp`), real transcripts + retention drop-off diagnostics, background VPH & competitor thumbnail/title history snapshots, and local YouTube Studio Impressions/CTR extension bridge.

@@ -4,5 +4,8 @@ dist/
 .env.local
 .env.*.local
 server/.tokens.enc
+server/*.sqlite
+server/*.sqlite-shm
+server/*.sqlite-wal
 *.log
 .DS_Store

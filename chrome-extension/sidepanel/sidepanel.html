@@ -3,101 +3,190 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <title>Youlyx — AI Coach Side Panel</title>
+    <meta name="color-scheme" content="dark light" />
+    <title>Youlyx — Side Panel</title>
     <style>
       :root {
-        color-scheme: light dark;
+        color-scheme: dark;
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       }
       body {
         margin: 0;
         padding: 16px;
-        background: #090d16;
-        color: #f8fafc;
-        font-size: 15px;
+        background: #181a20;
+        color: #f3f4f6;
+        font-size: 14px;
+        line-height: 1.45;
       }
       .header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        border-bottom: 1px solid #1f2937;
+        border-bottom: 1px solid #323744;
         padding-bottom: 12px;
         margin-bottom: 16px;
       }
       .brand {
-        font-weight: 800;
-        font-size: 18px;
-        color: #38bdf8;
+        font-weight: 700;
+        font-size: 16px;
+        color: #a5b4fc;
+      }
+      .pill {
+        font-size: 12px;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: rgba(165, 180, 252, 0.16);
+        color: #a5b4fc;
+      }
+      .pill.good {
+        background: rgba(52, 211, 153, 0.16);
+        color: #34d399;
+      }
+      .pill.fix {
+        background: rgba(251, 191, 36, 0.16);
+        color: #fbbf24;
       }
       .card {
-        background: #111827;
-        border: 1px solid #1f2937;
+        background: #20232b;
+        border: 1px solid #323744;
         border-radius: 12px;
-        padding: 16px;
-        margin-bottom: 16px;
+        padding: 14px;
+        margin-bottom: 14px;
+      }
+      .eyebrow {
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        color: #9ca3af;
+        text-transform: uppercase;
+        margin-bottom: 6px;
+        display: block;
       }
       .score-row {
-        display: flex;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
         gap: 8px;
-        margin: 12px 0;
+        margin: 10px 0;
       }
       .score-box {
-        background: #1e293b;
+        background: #2a2e39;
         padding: 8px 10px;
         border-radius: 8px;
-        flex: 1;
       }
       .score-box span {
         display: block;
         font-size: 12px;
-        color: #94a3b8;
+        color: #9ca3af;
       }
       .score-box strong {
-        font-size: 16px;
-        color: #34d399;
+        font-size: 15px;
+        color: #f3f4f6;
+      }
+      label {
+        display: block;
+        margin-bottom: 10px;
+      }
+      label span {
+        display: block;
+        font-size: 12px;
+        color: #9ca3af;
+        margin-bottom: 4px;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #323744;
+        background: #181a20;
+        color: #f3f4f6;
+        font-size: 13px;
       }
       .btn {
         width: 100%;
-        background: #38bdf8;
-        color: #090d16;
+        background: #a5b4fc;
+        color: #0f172a;
         border: none;
-        padding: 10px 12px;
+        padding: 9px 12px;
         border-radius: 8px;
-        font-weight: 800;
-        font-size: 15px;
+        font-weight: 700;
+        font-size: 14px;
         cursor: pointer;
+      }
+      .btn-ghost {
+        width: 100%;
+        background: transparent;
+        color: #f3f4f6;
+        border: 1px solid #323744;
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-weight: 600;
+        font-size: 13px;
+        cursor: pointer;
+        margin-top: 8px;
+      }
+      .muted {
+        color: #9ca3af;
+        font-size: 13px;
+      }
+      .tag-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .tag {
+        background: #2a2e39;
+        color: #d1d5db;
+        font-size: 12px;
+        padding: 3px 7px;
+        border-radius: 6px;
       }
     </style>
   </head>
   <body>
     <div class="header">
-      <span class="brand">Youlyx Side Panel</span>
-      <span style="font-size:12px;color:#34d399;font-weight:800">MV3 Active</span>
+      <span class="brand">Youlyx</span>
+      <span id="sp-status-pill" class="pill fix">Not Paired</span>
     </div>
 
     <div class="card">
-      <div id="sp-video-title" style="font-weight:700">Loading active video…</div>
+      <span class="eyebrow">Active YouTube Tab</span>
+      <div id="sp-video-title" style="font-weight: 600">Open a YouTube video or search page.</div>
       <div class="score-row">
         <div class="score-box">
-          <span>SEO Score</span>
-          <strong id="sp-seo-score">92/100</strong>
+          <span>Outlier Score</span>
+          <strong id="sp-outlier">—</strong>
         </div>
         <div class="score-box">
-          <span>Velocity</span>
-          <strong id="sp-vph" style="color:#38bdf8">418 VPH</strong>
-        </div>
-        <div class="score-box">
-          <span>Outlier</span>
-          <strong id="sp-outlier" style="color:#fbbf24">10.9×</strong>
+          <span>Keyword Score</span>
+          <strong id="sp-keyword">—</strong>
         </div>
       </div>
-      <button type="button" class="btn" id="sp-refresh-btn">Audit Active Tab</button>
+      <div id="sp-channel-meta" class="muted"></div>
+      <div id="sp-tags" class="tag-list"></div>
+      <button type="button" class="btn-ghost" id="sp-refresh-btn">Refresh Active Tab</button>
     </div>
 
     <div class="card">
-      <div id="sp-coach-ideas" style="margin-bottom:12px"></div>
-      <button type="button" class="btn" id="sp-generate-btn">Generate 3 Higher-CTR Titles</button>
+      <span class="eyebrow">Local Server Pairing</span>
+      <form id="sp-pair-form">
+        <label>
+          <span>Local Youlyx URL</span>
+          <input type="url" id="sp-server-url" placeholder="http://127.0.0.1:4173" required />
+        </label>
+        <label>
+          <span>Pairing Token (from Youlyx Settings)</span>
+          <input type="password" id="sp-token" placeholder="Paste token from Settings" autocomplete="off" />
+        </label>
+        <button type="submit" class="btn">Save &amp; Test Connection</button>
+      </form>
+      <p id="sp-pair-msg" class="muted" style="margin: 8px 0 0"></p>
+    </div>
+
+    <div class="card">
+      <span class="eyebrow">Saved Bookmarks</span>
+      <div id="sp-bookmarks" class="muted">No bookmarks saved yet.</div>
     </div>
 
     <script type="module" src="./sidepanel.js"></script>

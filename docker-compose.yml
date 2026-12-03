@@ -1,0 +1,26 @@
+services:
+  youlyx:
+    build: .
+    container_name: youlyx
+    ports:
+      - "127.0.0.1:4173:4173"
+    environment:
+      YOULYX_HOST: "0.0.0.0"
+      YOULYX_PORT: "4173"
+      YOULYX_WEB_ORIGIN: "http://127.0.0.1:4173"
+      YOULYX_DB_PATH: "/data/youlyx.sqlite"
+      YOULYX_TOKEN_FILE: "/data/.tokens.enc"
+      YOULYX_TOKEN_ENCRYPTION_KEY: "${YOULYX_TOKEN_ENCRYPTION_KEY:-}"
+      YOULYX_GOOGLE_CLIENT_ID: "${YOULYX_GOOGLE_CLIENT_ID:-}"
+      YOULYX_GOOGLE_CLIENT_SECRET: "${YOULYX_GOOGLE_CLIENT_SECRET:-}"
+      YOULYX_GOOGLE_REDIRECT_URI: "${YOULYX_GOOGLE_REDIRECT_URI:-http://127.0.0.1:4173/auth/callback}"
+      YOULYX_LLM_BASE_URL: "${YOULYX_LLM_BASE_URL:-}"
+      YOULYX_LLM_API_KEY: "${YOULYX_LLM_API_KEY:-}"
+      YOULYX_LLM_MODEL: "${YOULYX_LLM_MODEL:-}"
+      YOULYX_VISION_MODEL: "${YOULYX_VISION_MODEL:-}"
+    volumes:
+      - youlyx_data:/data
+    restart: unless-stopped
+
+volumes:
+  youlyx_data:

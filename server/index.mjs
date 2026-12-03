@@ -6,13 +6,68 @@ import { fileURLToPath } from 'node:url';
 import {
   READ_ONLY_SCOPES,
   fetchAuthenticatedChannel,
+  fetchUploadsVideos,
+  computeMedianViews,
   fetchLiveTodayPayload,
   fetchLiveAnalyticsPayload,
+  fetchLiveVideoInspectPayload,
   fetchLiveCommentsPayload,
   fetchLiveVideosPayload,
   fetchLiveChaptersPayload,
-  fetchLiveTranscriptsPayload
+  fetchLiveTranscriptsPayload,
+  fetchLiveCompetitorChannel,
+  fetchLiveTrendingPayload,
+  fetchLiveSimilarChannels,
+  fetchLiveKeywordAnalysis,
+  fetchYouTubeSuggestions
 } from './youtube-live.mjs';
+import {
+  CACHE_TTL_MS,
+  GLOBAL_DAILY_QUOTA_BUDGET,
+  SEARCH_LIST_DAILY_CAP,
+  VISION_DAILY_CAP,
+  YOUTUBE_CATEGORIES,
+  getConfig,
+  setConfig,
+  upsertChannel,
+  getChannel,
+  listChannels,
+  getSelectedChannelId,
+  setSelectedChannelId,
+  markChannelNeedsReconnect,
+  disconnectChannelInDb,
+  updateChannelProfile,
+  getChannelCache,
+  setChannelCache,
+  clearChannelCache,
+  countCachedEntries,
+  getDailyCounters,
+  assertQuotaAvailable,
+  recordChannelQuota,
+  incrementLlmCounter,
+  incrementVisionCounter,
+  listNicheChannels,
+  upsertNicheChannel,
+  removeNicheChannel,
+  getStoredOutliers,
+  saveKeywordResult,
+  listChannelKeywords,
+  saveChannelIdeas,
+  listChannelIdeas,
+  scoreTitleForProfile,
+  saveChannelTitles,
+  listChannelTitles,
+  saveThumbnailCritique,
+  getThumbnailCritiques,
+  shouldTakeChannelSnapshot,
+  recordVideoSnapshots,
+  computeChannelVelocityCard,
+  saveChannelComments,
+  saveCommentDraft,
+  getCommentDraftsMap,
+  saveMinedQuestions,
+  getMinedQuestions
+} from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -36,13 +91,27 @@ function loadDotEnv() {
 }
 loadDotEnv();
 
-const HOST = '127.0.0.1';
-const PORT = Number(process.env.YOULYX_PORT || 4173);
-const ALLOWED_ORIGIN = process.env.YOULYX_WEB_ORIGIN || `http://${HOST}:${PORT}`;
+const HOST = String(process.env.YOULYX_HOST || '127.0.0.1').trim();
+const PORT = Number(process.env.YOULYX_PORT ?? process.env.YOULYX_API_PORT ?? 4173);
+const ALLOWED_ORIGIN = process.env.YOULYX_WEB_ORIGIN || `http://127.0.0.1:${PORT}`;
 const DIST_DIR = path.resolve(rootDir, 'dist');
-const TOKEN_FILE = path.join(__dirname, '.tokens.enc');
+const TOKEN_FILE = process.env.YOULYX_TOKEN_FILE
+  ? path.resolve(process.env.YOULYX_TOKEN_FILE)
+  : path.join(__dirname, '.tokens.enc');
+fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
 
-// Derive 32-byte key for AES-256-GCM encryption of OAuth tokens at rest
+const CSP_HEADER = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' https://i.ytimg.com https://yt3.ggpht.com data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
 function getEncryptionKey() {
   const raw = process.env.YOULYX_TOKEN_ENCRYPTION_KEY || '';
   if (/^[0-9a-fA-F]{64}$/.test(raw)) {
@@ -74,71 +143,112 @@ function decryptObject(payloadStr) {
   return JSON.parse(decrypted.toString('utf8'));
 }
 
-function readStoredTokens() {
-  if (!fs.existsSync(TOKEN_FILE)) return null;
+// Multi-channel token vault in one encrypted 0600 file outside dist/
+function readTokenVault() {
+  if (!fs.existsSync(TOKEN_FILE)) return { channels: {} };
   try {
-    return decryptObject(fs.readFileSync(TOKEN_FILE, 'utf8'));
+    const raw = decryptObject(fs.readFileSync(TOKEN_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && raw.channels && typeof raw.channels === 'object') {
+      return raw;
+    }
+    // Migrate legacy single-channel token structure seamlessly
+    if (raw && raw.access_token && raw.channel?.channelId) {
+      const chId = String(raw.channel.channelId);
+      const migrated = {
+        channels: {
+          [chId]: {
+            access_token: raw.access_token,
+            refresh_token: raw.refresh_token || '',
+            expires_at: Number(raw.expires_at || 0),
+            scope: raw.scope || READ_ONLY_SCOPES.join(' '),
+            channel: raw.channel,
+            updatedAt: raw.updatedAt || new Date().toISOString()
+          }
+        }
+      };
+      writeTokenVault(migrated);
+      return migrated;
+    }
+    return { channels: {} };
   } catch {
-    return null;
+    return { channels: {} };
   }
 }
 
-function writeStoredTokens(tokenData) {
-  fs.writeFileSync(TOKEN_FILE, encryptObject(tokenData), { mode: 0o600 });
-}
-
-function deleteStoredTokens() {
-  if (fs.existsSync(TOKEN_FILE)) {
-    fs.unlinkSync(TOKEN_FILE);
+function writeTokenVault(vault) {
+  const safeVault =
+    vault && typeof vault === 'object' && vault.channels ? vault : { channels: {} };
+  fs.writeFileSync(TOKEN_FILE, encryptObject(safeVault), { mode: 0o600 });
+  try {
+    fs.chmodSync(TOKEN_FILE, 0o600);
+  } catch {
+    // Best effort chmod
   }
 }
 
-const SESSION_COOKIE_NAME = 'youlyx_session';
-const CACHE_TTL_MS = 15 * 60 * 1000;
-
-function parseCookies(req) {
-  const out = {};
-  const header = String(req.headers?.cookie || '');
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+function syncVaultToDatabase() {
+  const vault = readTokenVault();
+  for (const [channelId, entry] of Object.entries(vault.channels || {})) {
+    if (!channelId || !entry) continue;
+    upsertChannel({
+      ...(entry.channel || {}),
+      channelId,
+      connected: true,
+      needsReconnect: Boolean(entry.needsReconnect)
+    });
   }
-  return out;
+}
+syncVaultToDatabase();
+
+function getChannelTokenEntry(channelId) {
+  const targetId = channelId || getSelectedChannelId();
+  if (!targetId) return null;
+  const vault = readTokenVault();
+  return vault.channels?.[targetId] || null;
 }
 
-function safeEqualStrings(a, b) {
-  if (!a || !b) return false;
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
+function saveChannelTokenEntry(channelId, entry) {
+  if (!channelId) return;
+  const vault = readTokenVault();
+  vault.channels = vault.channels || {};
+  vault.channels[channelId] = {
+    ...(vault.channels[channelId] || {}),
+    ...entry,
+    updatedAt: new Date().toISOString()
+  };
+  writeTokenVault(vault);
 }
 
-function getActiveSession(req) {
-  const tokens = readStoredTokens();
-  if (!tokens?.access_token || !tokens?.sessionId) return null;
-  const cookies = parseCookies(req);
-  if (!safeEqualStrings(cookies[SESSION_COOKIE_NAME], tokens.sessionId)) return null;
-  return tokens;
+function removeChannelTokenEntry(channelId) {
+  if (!channelId) return;
+  const vault = readTokenVault();
+  if (vault.channels && channelId in vault.channels) {
+    delete vault.channels[channelId];
+    writeTokenVault(vault);
+  }
+  disconnectChannelInDb(channelId);
 }
 
-async function getValidAccessToken(req) {
-  const session = getActiveSession(req);
-  if (!session) return null;
-  const expiresAt = Number(session.expires_at || 0);
+async function getValidAccessTokenForChannel(channelId) {
+  const targetId = channelId || getSelectedChannelId();
+  if (!targetId) return null;
+  const entry = getChannelTokenEntry(targetId);
+  if (!entry || !entry.access_token) return null;
+
+  const expiresAt = Number(entry.expires_at || 0);
   if (!expiresAt || expiresAt > Date.now() + 60_000) {
-    return session.access_token;
+    return entry.access_token;
   }
+
   const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
   const clientSecret = process.env.YOULYX_GOOGLE_CLIENT_SECRET || '';
-  if (!session.refresh_token || !clientId || !clientSecret) {
+  if (!entry.refresh_token || !clientId || !clientSecret) {
     if (expiresAt <= Date.now()) {
-      throw new Error('OAuth session expired. Reconnect Google OAuth in Settings.');
+      markChannelNeedsReconnect(targetId, true);
+      saveChannelTokenEntry(targetId, { ...entry, needsReconnect: true });
+      throw new Error('OAuth session expired. Reconnect this channel in Settings.');
     }
-    return session.access_token;
+    return entry.access_token;
   }
 
   const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -147,159 +257,509 @@ async function getValidAccessToken(req) {
     body: new URLSearchParams({
       client_id: clientId,
       client_secret: clientSecret,
-      refresh_token: session.refresh_token,
+      refresh_token: entry.refresh_token,
       grant_type: 'refresh_token'
     })
   });
+
   if (!refreshRes.ok) {
-    throw new Error('OAuth session expired. Reconnect Google OAuth in Settings.');
+    // Never disconnect automatically; mark as Needs reconnect
+    markChannelNeedsReconnect(targetId, true);
+    saveChannelTokenEntry(targetId, { ...entry, needsReconnect: true });
+    throw new Error('OAuth token expired. Reconnect this channel in Settings.');
   }
+
   const refreshed = await refreshRes.json();
-  const nextSession = {
-    ...session,
-    access_token: refreshed.access_token || session.access_token,
+  const nextEntry = {
+    ...entry,
+    access_token: refreshed.access_token || entry.access_token,
     expires_at: Date.now() + Number(refreshed.expires_in || 3600) * 1000,
-    updatedAt: new Date().toISOString()
+    needsReconnect: false
   };
-  writeStoredTokens(nextSession);
-  return nextSession.access_token;
+  saveChannelTokenEntry(targetId, nextEntry);
+  markChannelNeedsReconnect(targetId, false);
+  return nextEntry.access_token;
 }
 
-// Server-side 15-minute TTL cache & daily quota tracker
-const responseCache = new Map();
 const pkceSessions = new Map();
-const demoPostedReplies = new Map();
+const recentQuotaCalls = [];
 
-function getCached(key) {
-  const entry = responseCache.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    responseCache.delete(key);
-    return null;
-  }
-  return entry.value;
-}
-
-function setCached(key, value, ttlMs = CACHE_TTL_MS) {
-  responseCache.set(key, {
-    value,
-    expiresAt: Date.now() + ttlMs
-  });
-}
-
-function currentUtcDay() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-const quotaState = {
-  day: currentUtcDay(),
-  dailyLimit: Number(process.env.YOULYX_DAILY_QUOTA_LIMIT || 10000),
-  usedUnits: 0,
-  cacheHits: 0,
-  cacheMisses: 0,
-  resetAt: new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString(),
-  recentCalls: []
-};
-
-function ensureQuotaDay() {
-  const today = currentUtcDay();
-  if (quotaState.day !== today) {
-    quotaState.day = today;
-    quotaState.usedUnits = 0;
-    quotaState.cacheHits = 0;
-    quotaState.cacheMisses = 0;
-    quotaState.recentCalls = [];
-    quotaState.resetAt = new Date(new Date().setUTCHours(24, 0, 0, 0)).toISOString();
-  }
-}
-
-function recordQuota(endpoint, cost, cached, status = 'OK') {
-  ensureQuotaDay();
-  if (cached) {
-    quotaState.cacheHits += 1;
-  } else {
-    quotaState.cacheMisses += 1;
-    quotaState.usedUnits = Math.min(quotaState.dailyLimit, quotaState.usedUnits + cost);
-  }
-  quotaState.recentCalls.unshift({
-    endpoint,
-    cost: cached ? 0 : cost,
-    cached,
-    status,
-    at: new Date().toISOString()
-  });
-  quotaState.recentCalls = quotaState.recentCalls.slice(0, 12);
+function makeQuotaRecorder(channelId) {
+  return function recordQuota(endpoint, cost, cached, status = 'OK') {
+    recordChannelQuota(channelId, endpoint, cost, cached);
+    recentQuotaCalls.unshift({
+      channelId,
+      endpoint,
+      cost: cached ? 0 : cost,
+      cached,
+      status,
+      at: new Date().toISOString()
+    });
+    if (recentQuotaCalls.length > 16) recentQuotaCalls.length = 16;
+  };
 }
 
 function getQuotaSnapshot() {
-  ensureQuotaDay();
-  const remainingUnits = Math.max(0, quotaState.dailyLimit - quotaState.usedUnits);
-  const percentUsed = Math.round((quotaState.usedUnits / Math.max(1, quotaState.dailyLimit)) * 100);
-  const warning80 = percentUsed >= 80;
+  const counters = getDailyCounters();
+  const channels = listChannels().map((ch) => ({
+    channelId: ch.channelId,
+    title: ch.title,
+    handle: ch.handle,
+    avatarUrl: ch.avatarUrl,
+    formatProfile: ch.formatProfile,
+    quotaUsedToday: ch.quotaUsedToday,
+    percentOfGlobal: Math.round((ch.quotaUsedToday / GLOBAL_DAILY_QUOTA_BUDGET) * 100)
+  }));
+  const warning80 = counters.percentUsed >= 80;
   return {
-    ...quotaState,
-    remainingUnits,
-    percentUsed,
+    ...counters,
     warning80,
     warningMessage: warning80
-      ? `YouTube quota is at ${percentUsed}% (${quotaState.usedUnits}/${quotaState.dailyLimit}) today.`
+      ? `YouTube quota is at ${counters.percentUsed}% (${counters.usedUnits}/${counters.dailyLimit}) today.`
       : '',
-    entriesCached: responseCache.size
+    entriesCached: countCachedEntries(),
+    perChannel: channels,
+    recentCalls: recentQuotaCalls.slice(0, 12)
   };
 }
 
-function getProviderStatus(req) {
-  const session = getActiveSession(req);
+// Startup snapshot check: store daily stats per video per channel in SQLite if older than 24 hours
+async function runStartupSnapshotsIfNeeded() {
+  const channels = listChannels().filter((c) => c.connected && !c.needsReconnect);
+  for (const ch of channels) {
+    if (!shouldTakeChannelSnapshot(ch.channelId)) continue;
+    try {
+      const token = await getValidAccessTokenForChannel(ch.channelId);
+      if (!token) continue;
+      const recorder = makeQuotaRecorder(ch.channelId);
+      let uploadsId = ch.uploadsPlaylistId;
+      if (!uploadsId) {
+        const fresh = await fetchAuthenticatedChannel(token, recorder);
+        uploadsId = fresh.uploadsPlaylistId;
+        upsertChannel({ ...ch, ...fresh });
+      }
+      if (uploadsId) {
+        const vids = await fetchUploadsVideos(token, uploadsId, recorder, 15);
+        recordVideoSnapshots(ch.channelId, vids);
+        const median = computeMedianViews(vids);
+        if (median > 0) {
+          upsertChannel({ ...ch, medianViews: median, videoCount: vids.length });
+        }
+      }
+    } catch {
+      // Best-effort startup snapshot
+    }
+  }
+}
+
+const FIXED_LLM_SYSTEM_PROMPT =
+  'You are Youlyx, a concise YouTube creator strategist. Use only the real channel data provided in the user message. Max 12 words per sentence. Never invent metrics. Follow the exact JSON output format requested.';
+
+const llmRuntimeState = {
+  verified: false,
+  testedAt: null,
+  lastError: ''
+};
+
+function isLocalLlmUrl(baseUrl = '') {
+  try {
+    const parsed = new URL(baseUrl);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === 'host.docker.internal'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getStoredLlmApiKey() {
+  const enc = getConfig('llm_api_key_enc', '');
+  if (!enc) return '';
+  try {
+    const obj = decryptObject(enc);
+    return String(obj?.apiKey || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function setStoredLlmApiKey(apiKey) {
+  const clean = String(apiKey || '').trim();
+  if (!clean) {
+    setConfig('llm_api_key_enc', '');
+    return;
+  }
+  setConfig('llm_api_key_enc', encryptObject({ apiKey: clean }));
+}
+
+function getExtToken() {
+  const stored = getConfig('ext_pairing_token', '').trim();
+  if (stored) return stored;
+  const fromEnv = String(process.env.YOULYX_EXT_TOKEN || '').trim();
+  if (fromEnv) {
+    setConfig('ext_pairing_token', fromEnv);
+    return fromEnv;
+  }
+  const generated = crypto.randomBytes(24).toString('hex');
+  setConfig('ext_pairing_token', generated);
+  return generated;
+}
+
+function regenerateExtToken() {
+  const next = crypto.randomBytes(24).toString('hex');
+  setConfig('ext_pairing_token', next);
+  return next;
+}
+
+function getLlmConfig() {
+  const provider = (getConfig('llm_provider', '') || String(process.env.YOULYX_LLM_PROVIDER || '')).trim() || 'openai-compatible';
+  const baseUrl = (getConfig('llm_base_url', '') || String(process.env.YOULYX_LLM_BASE_URL || ''))
+    .trim()
+    .replace(/\/+$/, '');
+  const storedKey = getStoredLlmApiKey();
+  const apiKey = storedKey || String(process.env.YOULYX_LLM_API_KEY || '').trim();
+  const model = (getConfig('llm_model', '') || String(process.env.YOULYX_LLM_MODEL || '')).trim();
+  const rawMaxTokens = (getConfig('llm_max_tokens', '') || String(process.env.YOULYX_LLM_MAX_TOKENS || '1500')).trim();
+  const rawDailyCap = (getConfig('llm_daily_cap', '') || String(process.env.YOULYX_LLM_DAILY_CAP || '200')).trim();
+  const maxTokens = Number(rawMaxTokens);
+  const dailyCap = Number(rawDailyCap);
+  const localEndpoint = isLocalLlmUrl(baseUrl);
+
+  const missing = [];
+  if (!baseUrl) missing.push('Base URL (YOULYX_LLM_BASE_URL)');
+  if (!apiKey && !localEndpoint) missing.push('API Key (YOULYX_LLM_API_KEY)');
+  if (!model) missing.push('Model (YOULYX_LLM_MODEL)');
+  if (!rawMaxTokens || !Number.isFinite(maxTokens) || maxTokens <= 0) missing.push('Max Tokens');
+  if (!rawDailyCap || !Number.isFinite(dailyCap) || dailyCap <= 0) missing.push('Daily Cap');
+
+  if (missing.length > 0) {
+    return {
+      configured: false,
+      provider,
+      baseUrl,
+      apiKey,
+      apiKeyConfigured: Boolean(apiKey),
+      localEndpoint,
+      model,
+      maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : 1500,
+      dailyCap: Number.isFinite(dailyCap) && dailyCap > 0 ? Math.floor(dailyCap) : 200,
+      missing,
+      error: `LLM provider not configured: missing ${missing.join(', ')}. Configure in Settings or .env.`
+    };
+  }
+
+  return {
+    configured: true,
+    provider,
+    baseUrl,
+    apiKey,
+    apiKeyConfigured: Boolean(apiKey),
+    localEndpoint,
+    model,
+    maxTokens: Math.floor(maxTokens),
+    dailyCap: Math.floor(dailyCap),
+    missing: [],
+    error: ''
+  };
+}
+
+function getVisionConfig() {
+  const visionModel = (getConfig('vision_model', '') || String(process.env.YOULYX_VISION_MODEL || '')).trim();
+  const llmCfg = getLlmConfig();
+  if (!visionModel) {
+    return {
+      configured: false,
+      model: '',
+      dailyCap: VISION_DAILY_CAP,
+      error: 'Set a Vision Model in Settings (or YOULYX_VISION_MODEL in .env) to enable thumbnail critique.'
+    };
+  }
+  if (!llmCfg.baseUrl || (!llmCfg.apiKey && !llmCfg.localEndpoint)) {
+    return {
+      configured: false,
+      model: visionModel,
+      dailyCap: VISION_DAILY_CAP,
+      error: 'Configure your LLM Base URL and API Key in Settings for vision calls.'
+    };
+  }
+  return {
+    configured: true,
+    model: visionModel,
+    baseUrl: llmCfg.baseUrl,
+    apiKey: llmCfg.apiKey,
+    maxTokens: Math.min(400, llmCfg.maxTokens || 400),
+    dailyCap: VISION_DAILY_CAP,
+    error: ''
+  };
+}
+
+async function callLlmProvider({ userPrompt, disableReasoning = false, maxTokensOverride = null }) {
+  const cfg = getLlmConfig();
+  if (!cfg.configured) {
+    const err = new Error(cfg.error);
+    err.status = 503;
+    err.needsProvider = true;
+    throw err;
+  }
+
+  const counters = getDailyCounters();
+  if (counters.llmCallsUsed >= cfg.dailyCap) {
+    const err = new Error(
+      `Daily LLM call cap reached (${counters.llmCallsUsed}/${cfg.dailyCap}).`
+    );
+    err.status = 429;
+    err.capHit = true;
+    throw err;
+  }
+
+  const maxTokens = maxTokensOverride
+    ? Math.max(1, Math.min(cfg.maxTokens, Math.floor(maxTokensOverride)))
+    : cfg.maxTokens;
+
+  const endpoint = `${cfg.baseUrl}/chat/completions`;
+  const buildBody = (withNoThink) => {
+    const body = {
+      model: cfg.model,
+      max_tokens: maxTokens,
+      messages: [
+        { role: 'system', content: FIXED_LLM_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt }
+      ]
+    };
+    if (withNoThink) {
+      body.chat_template_kwargs = { enable_thinking: false };
+    }
+    return JSON.stringify(body);
+  };
+
+  const callsToday = incrementLlmCounter();
+
+  const llmHeaders = {
+    'Content-Type': 'application/json',
+    ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {})
+  };
+
+  let resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: llmHeaders,
+    body: buildBody(disableReasoning)
+  });
+
+  if (!resp.ok && disableReasoning && (resp.status === 400 || resp.status === 422)) {
+    resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: llmHeaders,
+      body: buildBody(false)
+    });
+  }
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    let msg = `LLM API error (HTTP ${resp.status}).`;
+    try {
+      const parsed = JSON.parse(errText);
+      const upstreamMsg = parsed?.error?.message || parsed?.message;
+      if (upstreamMsg) msg = String(upstreamMsg).slice(0, 160);
+    } catch {
+      // Keep default message
+    }
+    const err = new Error(msg);
+    err.status = resp.status >= 400 && resp.status < 600 ? resp.status : 502;
+    throw err;
+  }
+
+  const data = await resp.json();
+  const content = String(data?.choices?.[0]?.message?.content || '').trim();
+  return {
+    content,
+    model: cfg.model,
+    callsToday,
+    dailyCap: cfg.dailyCap,
+    maxTokens
+  };
+}
+
+async function callVisionCritique({ thumbnailUrl, videoTitle }) {
+  const vCfg = getVisionConfig();
+  if (!vCfg.configured) {
+    const err = new Error(vCfg.error);
+    err.status = 503;
+    err.needsProvider = true;
+    throw err;
+  }
+
+  const counters = getDailyCounters();
+  if (counters.visionCallsUsed >= VISION_DAILY_CAP) {
+    const err = new Error(`Daily Vision cap reached (${counters.visionCallsUsed}/${VISION_DAILY_CAP}).`);
+    err.status = 429;
+    err.capHit = true;
+    throw err;
+  }
+
+  // Fetch thumbnail bytes and convert to base64 data URI so the vision model can inspect it directly
+  let imageDataUrl = thumbnailUrl;
+  try {
+    const imgRes = await fetch(thumbnailUrl, { signal: AbortSignal.timeout(5000) });
+    if (imgRes.ok) {
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      const mime = imgRes.headers.get('content-type') || 'image/jpeg';
+      imageDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+    }
+  } catch {
+    // Fallback to direct HTTPS URL if fetch fails
+  }
+
+  const callsToday = incrementVisionCounter();
+  const promptText = `Critique this YouTube thumbnail for "${videoTitle}".
+Return ONLY a JSON object with 3 keys: {"face":"...","contrast":"...","textSize":"..."}.
+Each value MUST be max 12 words, direct and actionable.`;
+
+  const resp = await fetch(`${vCfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(vCfg.apiKey ? { Authorization: `Bearer ${vCfg.apiKey}` } : {})
+    },
+    body: JSON.stringify({
+      model: vCfg.model,
+      max_tokens: vCfg.maxTokens,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: promptText },
+            { type: 'image_url', image_url: { url: imageDataUrl } }
+          ]
+        }
+      ]
+    })
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Vision model error (HTTP ${resp.status}): ${errText.slice(0, 120)}`);
+  }
+
+  const data = await resp.json();
+  const raw = String(data?.choices?.[0]?.message?.content || '').trim();
+
+  const clamp12Words = (str, fallback) => {
+    const clean = String(str || fallback || '')
+      .replace(/^[-*•\d.)\s"]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const words = clean.split(' ').filter(Boolean);
+    return words.slice(0, 12).join(' ');
+  };
+
+  let bullets = [];
+  try {
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (match) {
+      const obj = JSON.parse(match[0]);
+      bullets = [
+        { aspect: 'Face', text: clamp12Words(obj.face || obj.Face, 'Add an expressive close-up face for stronger eye contact.') },
+        { aspect: 'Contrast', text: clamp12Words(obj.contrast || obj.Contrast, 'Increase foreground-to-background separation with brighter subject lighting.') },
+        { aspect: 'Text size', text: clamp12Words(obj.textSize || obj.text_size || obj['Text size'], 'Keep overlay text under four bold high-contrast words.') }
+      ];
+    }
+  } catch {
+    // Fall back to line parsing
+  }
+
+  if (bullets.length !== 3) {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter(Boolean);
+    const aspects = ['Face', 'Contrast', 'Text size'];
+    bullets = aspects.map((aspect, idx) => ({
+      aspect,
+      text: clamp12Words(
+        lines[idx]?.replace(/^(face|contrast|text\s*size)\s*:\s*/i, ''),
+        `${aspect} check completed on live thumbnail.`
+      )
+    }));
+  }
+
+  return {
+    model: vCfg.model,
+    callsToday,
+    dailyCap: VISION_DAILY_CAP,
+    remainingToday: Math.max(0, VISION_DAILY_CAP - callsToday),
+    bullets
+  };
+}
+
+function getProviderStatus() {
+  const counters = getDailyCounters();
   const hasYtOAuth = Boolean(process.env.YOULYX_GOOGLE_CLIENT_ID && process.env.YOULYX_GOOGLE_CLIENT_SECRET);
-  const hasLlmKey = Boolean(process.env.YOULYX_LLM_API_KEY);
-  const hasImageKey = Boolean(process.env.YOULYX_IMAGE_API_KEY);
+  const llmCfg = getLlmConfig();
+  const visionCfg = getVisionConfig();
+  const selectedId = getSelectedChannelId();
+  const selectedChannel = getChannel(selectedId);
+  const tokenEntry = getChannelTokenEntry(selectedId);
+  const grantedScopes = String(tokenEntry?.scope || '');
 
   return {
     youtube: {
       id: 'youtube',
       name: 'YouTube Data & Analytics API',
       scope: 'Read-only analytics, comments, videos',
-      connected: Boolean(session),
+      connected: Boolean(selectedChannel && selectedChannel.connected && !selectedChannel.needsReconnect),
       oauthConfigured: hasYtOAuth,
       writeScopeGranted: false,
-      channelId: session?.channel?.channelId || '',
-      channelTitle: session?.channel?.channelTitle || '',
-      channelHandle: session?.channel?.channelHandle || '',
-      mode: session ? 'Live' : 'Demo'
+      commentsScopeGranted: grantedScopes.includes('youtube.force-ssl'),
+      channelId: selectedChannel?.channelId || '',
+      channelTitle: selectedChannel?.title || '',
+      channelHandle: selectedChannel?.handle || '',
+      avatarUrl: selectedChannel?.avatarUrl || '',
+      subscribers: selectedChannel?.subscribers ?? null,
+      formatProfile: selectedChannel?.formatProfile || 'longform',
+      mode: selectedChannel ? (selectedChannel.needsReconnect ? 'Needs reconnect' : 'Live') : 'Disconnected'
     },
     llm: {
       id: 'llm',
-      name: 'LLMProvider (Titles, Coach, Scripts, Replies)',
-      provider: process.env.YOULYX_LLM_PROVIDER || 'gemini',
-      model: process.env.YOULYX_LLM_MODEL || 'gemini-2.5-flash',
-      connected: hasLlmKey,
-      mode: hasLlmKey ? 'Live API' : 'Demo Mode'
+      name: 'LLMProvider (Titles, Ideas, Scripts, Coach)',
+      provider: llmCfg.provider || 'Not set',
+      model: llmCfg.model || 'Not set',
+      configured: llmCfg.configured,
+      verified: llmRuntimeState.verified,
+      connected: Boolean(llmCfg.configured),
+      callsToday: counters.llmCallsUsed,
+      dailyCap: llmCfg.dailyCap,
+      maxTokens: llmCfg.maxTokens,
+      testedAt: llmRuntimeState.testedAt,
+      lastError: llmRuntimeState.lastError,
+      mode: !llmCfg.configured ? 'Not configured' : llmRuntimeState.verified ? 'Live' : 'Ready'
+    },
+    vision: {
+      id: 'vision',
+      name: 'VisionProvider (Thumbnail Critique)',
+      model: visionCfg.model || 'Not set (YOULYX_VISION_MODEL)',
+      configured: visionCfg.configured,
+      connected: visionCfg.configured,
+      callsToday: counters.visionCallsUsed,
+      dailyCap: VISION_DAILY_CAP,
+      remainingToday: counters.visionCallsRemaining,
+      mode: visionCfg.configured ? 'Live' : 'Not configured'
     },
     image: {
       id: 'image',
-      name: 'ImageProvider (Thumbnail Generator & Refiner)',
+      name: 'ImageProvider (Thumbnail Generation)',
       provider: process.env.YOULYX_IMAGE_PROVIDER || 'gemini',
-      model: process.env.YOULYX_IMAGE_MODEL || 'imagen-3.0-generate-002',
-      connected: hasImageKey,
-      mode: hasImageKey ? 'Live API' : 'Demo Mode'
-    },
-    keywords: {
-      id: 'keywords',
-      name: 'KeywordVolumeAdapter',
-      connected: Boolean(process.env.YOULYX_KEYWORD_PROVIDER_URL),
-      mode: process.env.YOULYX_KEYWORD_PROVIDER_URL ? 'Live Adapter' : 'Demo Mode'
-    },
-    outliers: {
-      id: 'outliers',
-      name: 'OutlierAndTrendingAdapter',
-      connected: Boolean(process.env.YOULYX_OUTLIER_PROVIDER_URL),
-      mode: process.env.YOULYX_OUTLIER_PROVIDER_URL ? 'Live Adapter' : 'Demo Mode'
+      model: process.env.YOULYX_IMAGE_MODEL || 'Not configured',
+      connected: Boolean(process.env.YOULYX_IMAGE_API_KEY),
+      mode: process.env.YOULYX_IMAGE_API_KEY ? 'Live' : 'Not configured'
     },
     social: {
       id: 'social',
-      name: 'TikTokAndInstagramAdapter',
+      name: 'TikTok & Instagram Provider',
       connected: Boolean(process.env.YOULYX_SOCIAL_PROVIDER_URL),
-      mode: process.env.YOULYX_SOCIAL_PROVIDER_URL ? 'Live Adapter' : 'Demo Mode'
+      mode: process.env.YOULYX_SOCIAL_PROVIDER_URL ? 'Live' : 'Not configured'
     }
   };
 }
@@ -318,863 +778,1564 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
-function sendPlainText(res, status, message) {
-  res.writeHead(status, {
-    'Content-Type': 'text/plain; charset=utf-8',
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'no-store'
-  });
-  res.end(message);
-}
-
-function sendPlainAuthErrorPage(res, status, title, message) {
-  const safeHtml = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${title}</title>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 48px auto; max-width: 520px; padding: 0 20px; color: #111827; line-height: 1.5; }
-    h1 { font-size: 20px; margin-bottom: 8px; }
-    p { font-size: 15px; color: #374151; margin-bottom: 20px; }
-    a { font-size: 15px; color: #1d4ed8; }
-  </style>
-</head>
-<body>
-  <h1>${title}</h1>
-  <p>${message}</p>
-  <a href="/?route=settings">Back to Settings</a>
-</body>
-</html>`;
-  res.writeHead(status, {
-    'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'"
-  });
-  res.end(safeHtml);
-}
-
-const STATIC_MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.ico': 'image/x-icon',
-  '.json': 'application/json; charset=utf-8',
-  '.woff2': 'font/woff2',
-  '.txt': 'text/plain; charset=utf-8'
-};
-
-const BLOCKED_STATIC_ROOTS = new Set([
-  'src',
-  'server',
-  'scripts',
-  'node_modules',
-  'chrome-extension',
-  'package.json',
-  'package-lock.json',
-  'vite.config.js'
-]);
-
-function serveStaticDist(req, res, url) {
-  let decodedPath;
-  try {
-    decodedPath = decodeURIComponent(url.pathname || '/');
-  } catch {
-    return sendPlainText(res, 404, 'Not found');
-  }
-
-  if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
-    return sendPlainText(res, 404, 'Not found');
-  }
-
-  const segments = decodedPath.split('/').filter(Boolean);
-  if (
-    segments.some((seg) => seg === '.' || seg === '..' || seg.startsWith('.')) ||
-    (segments.length > 0 && BLOCKED_STATIC_ROOTS.has(segments[0]))
-  ) {
-    return sendPlainText(res, 404, 'Not found');
-  }
-
-  const relPath = segments.length === 0 ? 'index.html' : segments.join('/');
-  const indexHtmlPath = path.join(DIST_DIR, 'index.html');
-  const candidate = path.resolve(DIST_DIR, relPath);
-  if (candidate !== indexHtmlPath && !candidate.startsWith(DIST_DIR + path.sep)) {
-    return sendPlainText(res, 404, 'Not found');
-  }
-
-  if (relPath === 'index.html' && !fs.existsSync(candidate)) {
-    return sendPlainText(res, 503, 'Production build missing. Run npm run build.');
-  }
-
-  let stat;
-  try {
-    stat = fs.statSync(candidate);
-  } catch {
-    return sendPlainText(res, 404, 'Not found');
-  }
-  if (!stat.isFile()) {
-    return sendPlainText(res, 404, 'Not found');
-  }
-
-  const ext = path.extname(candidate).toLowerCase();
-  const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
-  const cacheControl =
-    ext === '.html'
-      ? 'no-cache'
-      : relPath.startsWith('assets/')
-        ? 'public, max-age=31536000, immutable'
-        : 'public, max-age=300';
-
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Content-Length': stat.size,
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': cacheControl
-  });
-  if (req.method === 'HEAD') {
-    return res.end();
-  }
-  return fs.createReadStream(candidate).pipe(res);
-}
-
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    let raw = '';
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 1_000_000) {
+      raw += chunk;
+      if (raw.length > 1_000_000) {
         reject(new Error('Payload too large'));
       }
     });
     req.on('end', () => {
+      if (!raw) return resolve({});
       try {
-        resolve(body ? JSON.parse(body) : {});
-      } catch (err) {
-        reject(err);
+        resolve(JSON.parse(raw));
+      } catch (e) {
+        reject(e);
       }
     });
     req.on('error', reject);
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  // Enforce strict CORS for browser requests
+// 12. SECURITY — Rate limiter on /api routes (sliding 60s window per IP)
+const rateLimitBuckets = new Map();
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQ = 180;
+
+function checkApiRateLimit(req) {
+  const ip = req.socket?.remoteAddress || '127.0.0.1';
+  const now = Date.now();
+  let bucket = rateLimitBuckets.get(ip);
+  if (!bucket || now - bucket.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    bucket = { windowStart: now, count: 0 };
+    rateLimitBuckets.set(ip, bucket);
+  }
+  bucket.count += 1;
+  return {
+    allowed: bucket.count <= RATE_LIMIT_MAX_REQ,
+    remaining: Math.max(0, RATE_LIMIT_MAX_REQ - bucket.count)
+  };
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2'
+};
+
+function serveStaticDist(req, res, url) {
+  let relPath;
+  try {
+    relPath = decodeURIComponent(url.pathname || '/');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
+    return res.end('Bad request');
+  }
+
+  // 12. SECURITY: /.env, /.secrets, any dotfile, /server.js, /package.json and /src return 404
+  const segments = relPath.split('/').filter(Boolean);
+  const hasDotSegment = segments.some((seg) => seg.startsWith('.'));
+  const isBlockedFile =
+    /^\/(?:server\.js|server\.mjs|package\.json|package-lock\.json|vite\.config\.[^/]+|project\.md|README\.md)$/i.test(
+      relPath
+    ) ||
+    relPath === '/server' ||
+    relPath.startsWith('/server/') ||
+    relPath === '/src' ||
+    relPath.startsWith('/src/') ||
+    relPath === '/tests' ||
+    relPath.startsWith('/tests/') ||
+    relPath === '/scripts' ||
+    relPath.startsWith('/scripts/') ||
+    relPath === '/extension' ||
+    relPath.startsWith('/extension/') ||
+    relPath === '/chrome-extension' ||
+    relPath.startsWith('/chrome-extension/');
+
+  if (hasDotSegment || isBlockedFile) {
+    res.writeHead(404, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return res.end('Not found');
+  }
+
+  if (!fs.existsSync(DIST_DIR)) {
+    return sendJson(res, 404, {
+      error: 'Production build not found in dist/. Run `npm run build` first.'
+    });
+  }
+
+  if (relPath === '/') relPath = '/index.html';
+
+  const safeTarget = path.resolve(DIST_DIR, `.${relPath}`);
+  const isInsideDist = safeTarget === DIST_DIR || safeTarget.startsWith(`${DIST_DIR}${path.sep}`);
+  let filePath = isInsideDist ? safeTarget : path.join(DIST_DIR, 'index.html');
+
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    if (path.extname(relPath)) {
+      res.writeHead(404, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end('Not found');
+    }
+    filePath = path.join(DIST_DIR, 'index.html');
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const isImmutableAsset = relPath.startsWith('/assets/') && ext !== '.html';
+
+  const headers = {
+    'Content-Type': contentType,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache'
+  };
+  if (ext === '.html') {
+    headers['Content-Security-Policy'] = CSP_HEADER;
+  }
+
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    return res.end();
+  }
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function verifyOrigin(req) {
   const origin = req.headers.origin;
-  if (origin && origin !== ALLOWED_ORIGIN) {
-    return sendJson(res, 403, { error: 'Forbidden origin' });
+  if (!origin) return true;
+  const allowed = new Set([
+    ALLOWED_ORIGIN,
+    `http://127.0.0.1:${PORT}`,
+    `http://localhost:${PORT}`,
+    'http://127.0.0.1:4173',
+    'http://localhost:4173',
+    'http://127.0.0.1:5173',
+    'http://localhost:5173'
+  ]);
+  return allowed.has(origin);
+}
+
+function computeCompetitorVerdict(ownSubs = 0, compSubs = 0) {
+  const own = Number(ownSubs) || 0;
+  const comp = Number(compSubs) || 0;
+  if (own >= comp && own > 0) {
+    return { status: 'good', text: 'You Lead' };
+  }
+  if (comp <= Math.max(own * 2, 100)) {
+    return { status: 'fix', text: 'Close Pace' };
+  }
+  return { status: 'problem', text: 'Ahead' };
+}
+
+function parseTimestampSec(ts = '00:00') {
+  const parts = String(ts || '00:00')
+    .trim()
+    .split(':')
+    .map((n) => Number(n));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+
+function formatSecTs(totalSec = 0) {
+  const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+
+  // 13. CHROME EXTENSION CORS & ENDPOINT (/api/ext) — strict extension-only CORS, no cookies
+  if (url.pathname === '/api/ext') {
+    const reqOrigin = String(req.headers.origin || '');
+    const configuredExtOrigin = String(process.env.YOULYX_EXT_ORIGIN || '').trim();
+    const isExtOrigin = configuredExtOrigin
+      ? reqOrigin === configuredExtOrigin
+      : /^chrome-extension:\/\/[a-p]{32}$/.test(reqOrigin);
+
+    const extCorsHeaders = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      ...(isExtOrigin
+        ? {
+            'Access-Control-Allow-Origin': reqOrigin,
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Headers': 'X-Youlyx-Token, Content-Type',
+            Vary: 'Origin'
+          }
+        : {})
+    };
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(isExtOrigin ? 204 : 403, extCorsHeaders);
+      return res.end();
+    }
+
+    if (reqOrigin && !isExtOrigin) {
+      res.writeHead(403, extCorsHeaders);
+      return res.end(JSON.stringify({ error: 'Extension origin not allowed' }));
+    }
+
+    const expectedToken = getExtToken();
+    const providedToken = String(req.headers['x-youlyx-token'] || '').trim();
+    const validToken =
+      expectedToken.length > 0 &&
+      providedToken.length === expectedToken.length &&
+      crypto.timingSafeEqual(Buffer.from(providedToken), Buffer.from(expectedToken));
+
+    if (!validToken) {
+      res.writeHead(401, extCorsHeaders);
+      return res.end(JSON.stringify({ error: 'Invalid or missing extension token' }));
+    }
+
+    const activeChannelId = getSelectedChannelId();
+    const activeChannel = getChannel(activeChannelId);
+    const videoId = String(url.searchParams.get('videoId') || '').trim();
+    const query = String(url.searchParams.get('q') || '').trim();
+    const rawViews = Number(url.searchParams.get('views') || 0);
+
+    let outlierScore = null;
+    let outlierLabel = 'No baseline';
+    if (videoId && activeChannelId) {
+      const outliers = getStoredOutliers(activeChannelId, activeChannel?.formatProfile || 'longform');
+      const matched = outliers.find((o) => o.videoId === videoId);
+      if (matched) {
+        outlierScore = matched.outlierScore;
+        outlierLabel = `${matched.outlierScore.toFixed(1)}× outlier`;
+      } else if (rawViews > 0 && (activeChannel?.medianViews || 0) > 0) {
+        outlierScore = Number((rawViews / activeChannel.medianViews).toFixed(1));
+        outlierLabel = `${outlierScore.toFixed(1)}× vs median (estimate)`;
+      }
+    } else if (rawViews > 0 && (activeChannel?.medianViews || 0) > 0) {
+      outlierScore = Number((rawViews / activeChannel.medianViews).toFixed(1));
+      outlierLabel = `${outlierScore.toFixed(1)}× vs median (estimate)`;
+    }
+
+    let keywordOpportunity = null;
+    if (query) {
+      const storedKw = listChannelKeywords(activeChannelId).find(
+        (k) => k.keyword.toLowerCase() === query.toLowerCase()
+      );
+      if (storedKw) {
+        keywordOpportunity = {
+          keyword: storedKw.keyword,
+          score: storedKw.opportunityScore,
+          verdictStatus: storedKw.verdictStatus,
+          verdictText: `${storedKw.verdictText} · ${storedKw.opportunityScore}/100 (estimate)`
+        };
+      } else {
+        const sug = await fetchYouTubeSuggestions(query);
+        const count = sug.suggestions.length;
+        const estScore = sug.available ? Math.max(25, Math.min(92, Math.round((count / 10) * 85))) : 50;
+        const status = estScore >= 65 ? 'good' : estScore >= 40 ? 'fix' : 'problem';
+        const text = estScore >= 65 ? 'Good' : estScore >= 40 ? 'Okay' : 'Hard';
+        keywordOpportunity = {
+          keyword: query,
+          score: estScore,
+          verdictStatus: status,
+          verdictText: `${text} · ${estScore}/100 (estimate)`
+        };
+      }
+    }
+
+    res.writeHead(200, extCorsHeaders);
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        videoId,
+        channelId: activeChannelId,
+        channelTitle: activeChannel?.title || '',
+        channelHandle: activeChannel?.handle || '',
+        medianViews: activeChannel?.medianViews || 0,
+        formatProfile: activeChannel?.formatProfile || 'longform',
+        outlierScore,
+        outlierLabel,
+        keywordOpportunity
+      })
+    );
   }
 
   if (req.method === 'OPTIONS') {
-    return sendJson(res, 204, {});
+    return sendJson(res, 200, { ok: true });
   }
 
-  const url = new URL(req.url, `http://${HOST}:${PORT}`);
+  if (url.pathname.startsWith('/api/')) {
+    const rl = checkApiRateLimit(req);
+    if (!rl.allowed) {
+      return sendJson(
+        res,
+        429,
+        { error: 'Rate limit exceeded. Try again in 60 seconds.' },
+        { 'Retry-After': '60' }
+      );
+    }
+  }
 
-  // 1. Health & Provider Status + Quota Meter
-  if (req.method === 'GET' && url.pathname === '/api/status') {
+  if (req.method === 'POST' && !verifyOrigin(req)) {
+    return sendJson(res, 403, { error: 'Origin not allowed' });
+  }
+
+  // 1. Health, Multi-Channel Roster & Provider Status
+  if (req.method === 'GET' && url.pathname === '/api/providers/status') {
+    const selectedChannelId = getSelectedChannelId();
+    const channels = listChannels();
+    const selectedChannel = getChannel(selectedChannelId);
     return sendJson(res, 200, {
-      app: 'Youlyx',
-      host: HOST,
-      providers: getProviderStatus(req),
+      selectedChannelId,
+      selectedChannel,
+      channels,
+      providers: getProviderStatus(),
       quota: getQuotaSnapshot()
     });
   }
 
-  function createOAuthAuthorizeUrl() {
-    const state = crypto.randomBytes(16).toString('hex');
+  // 2. Quota Status Endpoint
+  if (req.method === 'GET' && url.pathname === '/api/quota') {
+    return sendJson(res, 200, getQuotaSnapshot());
+  }
+
+  // 2a. Runtime Settings & Extension Pairing Config (never returns raw API keys)
+  if (req.method === 'GET' && url.pathname === '/api/settings/config') {
+    const llmCfg = getLlmConfig();
+    const visionCfg = getVisionConfig();
+    const extToken = getExtToken();
+    return sendJson(res, 200, {
+      ok: true,
+      llm: {
+        provider: llmCfg.provider,
+        baseUrl: llmCfg.baseUrl,
+        model: llmCfg.model,
+        visionModel: visionCfg.model,
+        maxTokens: llmCfg.maxTokens,
+        dailyCap: llmCfg.dailyCap,
+        apiKeyConfigured: llmCfg.apiKeyConfigured,
+        localEndpoint: llmCfg.localEndpoint,
+        configured: llmCfg.configured
+      },
+      extension: {
+        token: extToken,
+        serverUrl: ALLOWED_ORIGIN
+      },
+      categories: YOUTUBE_CATEGORIES
+    });
+  }
+
+  // 2b. Save Runtime LLM & Vision Settings (encrypted API key in SQLite)
+  if (req.method === 'POST' && url.pathname === '/api/settings/llm') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const provider = String(body.provider || 'openai-compatible').trim().slice(0, 64);
+    const baseUrl = String(body.baseUrl || '').trim().replace(/\/+$/, '').slice(0, 300);
+    const model = String(body.model || '').trim().slice(0, 120);
+    const visionModel = String(body.visionModel || '').trim().slice(0, 120);
+    const maxTokens = Math.min(8192, Math.max(64, Math.floor(Number(body.maxTokens) || 1500)));
+    const dailyCap = Math.min(5000, Math.max(1, Math.floor(Number(body.dailyCap) || 200)));
+
+    if (baseUrl) {
+      try {
+        const parsed = new URL(baseUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+          return sendJson(res, 400, { ok: false, error: 'Base URL must use http:// or https://.' });
+        }
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Enter a valid LLM Base URL.' });
+      }
+    }
+
+    setConfig('llm_provider', provider);
+    setConfig('llm_base_url', baseUrl);
+    setConfig('llm_model', model);
+    setConfig('vision_model', visionModel);
+    setConfig('llm_max_tokens', String(maxTokens));
+    setConfig('llm_daily_cap', String(dailyCap));
+
+    if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+      setStoredLlmApiKey(body.apiKey.trim());
+    } else if (body.clearApiKey === true) {
+      setStoredLlmApiKey('');
+    }
+
+    llmRuntimeState.verified = false;
+    llmRuntimeState.lastError = '';
+
+    const updated = getLlmConfig();
+    const updatedVision = getVisionConfig();
+    return sendJson(res, 200, {
+      ok: true,
+      llm: {
+        provider: updated.provider,
+        baseUrl: updated.baseUrl,
+        model: updated.model,
+        visionModel: updatedVision.model,
+        maxTokens: updated.maxTokens,
+        dailyCap: updated.dailyCap,
+        apiKeyConfigured: updated.apiKeyConfigured,
+        localEndpoint: updated.localEndpoint,
+        configured: updated.configured
+      },
+      providers: getProviderStatus()
+    });
+  }
+
+  // 2c. Rotate Chrome Extension Pairing Token
+  if (req.method === 'POST' && url.pathname === '/api/settings/ext-token/regenerate') {
+    const token = regenerateExtToken();
+    return sendJson(res, 200, {
+      ok: true,
+      token,
+      serverUrl: ALLOWED_ORIGIN
+    });
+  }
+
+  // 0a. Multi-Channel Selection (remembered in server config, not in URL)
+  if (req.method === 'POST' && url.pathname === '/api/channels/select') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const channelId = String(body.channelId || '').trim();
+    const selected = setSelectedChannelId(channelId);
+    if (!selected) {
+      return sendJson(res, 404, { ok: false, error: 'Channel not found.' });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      selectedChannelId: selected.channelId,
+      selectedChannel: selected,
+      channels: listChannels()
+    });
+  }
+
+  // 0b. Update Channel Format Profile (longform | shorts) & Region/Category
+  if (req.method === 'POST' && url.pathname === '/api/channels/profile') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const channelId = String(body.channelId || getSelectedChannelId()).trim();
+    const updated = updateChannelProfile(channelId, {
+      formatProfile: body.formatProfile,
+      categoryId: body.categoryId,
+      regionCode: body.regionCode,
+      nicheContext: body.nicheContext
+    });
+    if (!updated) {
+      return sendJson(res, 404, { ok: false, error: 'Channel not found.' });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      channel: updated,
+      channels: listChannels()
+    });
+  }
+
+  // 3. Google OAuth 2.0 Authorization Code + PKCE Starter (Per-channel consent flow)
+  if (req.method === 'GET' && url.pathname === '/auth/google/start') {
+    const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID;
+    const redirectUri =
+      process.env.YOULYX_GOOGLE_REDIRECT_URI || `http://${HOST}:${PORT}/auth/google/callback`;
+
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+    const state = crypto.randomBytes(16).toString('hex');
+    pkceSessions.set(state, { codeVerifier, createdAt: Date.now() });
 
-    pkceSessions.set(state, {
-      codeVerifier,
-      createdAt: Date.now()
-    });
-
-    const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
-    const redirectUri =
-      process.env.YOULYX_GOOGLE_REDIRECT_URI || `${ALLOWED_ORIGIN}/auth/callback`;
+    const scopes = READ_ONLY_SCOPES.join(' ');
 
     if (!clientId) {
-      return { configured: false, authUrl: '', redirectUri };
+      return sendJson(res, 200, {
+        configured: false,
+        pkceReady: true,
+        scopes: READ_ONLY_SCOPES,
+        message: 'Set YOULYX_GOOGLE_CLIENT_ID and YOULYX_GOOGLE_CLIENT_SECRET in .env to enable Google OAuth.'
+      });
     }
 
     const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     authUrl.searchParams.set('client_id', clientId);
     authUrl.searchParams.set('redirect_uri', redirectUri);
     authUrl.searchParams.set('response_type', 'code');
-    authUrl.searchParams.set('scope', READ_ONLY_SCOPES.join(' '));
-    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('scope', scopes);
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
     authUrl.searchParams.set('access_type', 'offline');
-    authUrl.searchParams.set('prompt', 'consent');
-    return { configured: true, authUrl: authUrl.toString(), redirectUri };
-  }
+    authUrl.searchParams.set('prompt', 'consent select_account');
+    authUrl.searchParams.set('state', state);
 
-  // 2. OAuth 2.0 Read-Only PKCE + State Initiation (/auth/login & /api/auth/google/start)
-  if (req.method === 'GET' && url.pathname === '/auth/login') {
-    const flow = createOAuthAuthorizeUrl();
-    if (!flow.configured) {
-      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=missing_config` });
-      return res.end();
-    }
-    res.writeHead(302, { Location: flow.authUrl });
-    return res.end();
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/auth/google/start') {
-    const flow = createOAuthAuthorizeUrl();
     return sendJson(res, 200, {
-      configured: flow.configured,
-      authUrl: flow.configured ? '/auth/login' : '',
-      requestedScopes: READ_ONLY_SCOPES,
-      message: flow.configured
-        ? 'Redirecting to Google OAuth (read-only)...'
-        : 'Set YOULYX_GOOGLE_CLIENT_ID and YOULYX_GOOGLE_CLIENT_SECRET in .env to connect.'
+      configured: true,
+      pkceReady: true,
+      scopes: READ_ONLY_SCOPES,
+      authUrl: authUrl.toString()
     });
   }
 
-  // 3. OAuth Callback with State + PKCE Verification + HttpOnly Session Cookie
+  // 3a. Google OAuth Callback (Supports both /auth/google/callback and /auth/callback)
   if (
     req.method === 'GET' &&
-    (url.pathname === '/auth/callback' || url.pathname === '/api/auth/google/callback')
+    (url.pathname === '/auth/google/callback' || url.pathname === '/auth/callback')
   ) {
-    const state = url.searchParams.get('state') || '';
-    const session = state ? pkceSessions.get(state) : null;
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const pkce = state ? pkceSessions.get(state) : null;
     if (state) pkceSessions.delete(state);
 
-    const expired = !state || !session || Date.now() - session.createdAt > 10 * 60 * 1000;
-    if (expired) {
-      return sendPlainAuthErrorPage(
-        res,
-        400,
-        'Sign-in rejected',
-        'Missing, mismatched, or expired OAuth state. Return to Settings and try connecting again.'
-      );
-    }
-
-    if (url.searchParams.get('error')) {
-      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=cancelled` });
-      return res.end();
-    }
-
-    const code = url.searchParams.get('code') || '';
-    if (!code) {
-      return sendPlainAuthErrorPage(
-        res,
-        400,
-        'Sign-in rejected',
-        'Missing OAuth authorization code. Return to Settings and try connecting again.'
+    const isExpired = pkce && Date.now() - Number(pkce.createdAt || 0) > 10 * 60 * 1000;
+    if (!code || !pkce || isExpired) {
+      res.writeHead(400, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store'
+      });
+      return res.end(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>OAuth Error</title></head><body><h1>Invalid or expired OAuth state</h1><p>Please restart Google OAuth sign-in from Youlyx Settings.</p></body></html>'
       );
     }
 
     const clientId = process.env.YOULYX_GOOGLE_CLIENT_ID || '';
     const clientSecret = process.env.YOULYX_GOOGLE_CLIENT_SECRET || '';
     const redirectUri =
-      process.env.YOULYX_GOOGLE_REDIRECT_URI || `${ALLOWED_ORIGIN}/auth/callback`;
+      process.env.YOULYX_GOOGLE_REDIRECT_URI || `http://${HOST}:${PORT}/auth/google/callback`;
 
     try {
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
+          code,
           client_id: clientId,
           client_secret: clientSecret,
-          code,
-          code_verifier: session.codeVerifier,
+          redirect_uri: redirectUri,
           grant_type: 'authorization_code',
-          redirect_uri: redirectUri
+          code_verifier: pkce.codeVerifier
         })
       });
       const tokenJson = await tokenRes.json();
       if (!tokenRes.ok || !tokenJson.access_token) {
-        res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=error` });
+        res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/` });
         return res.end();
       }
 
-      let channel = { channelId: '', channelTitle: 'Connected Channel', channelHandle: '@youtube', uploadsPlaylistId: '' };
-      try {
-        channel = await fetchAuthenticatedChannel(tokenJson.access_token, recordQuota);
-      } catch {
-        // Keep safe placeholder if channel metadata fetch failed
-      }
+      const tempRecorder = makeQuotaRecorder('');
+      const channel = await fetchAuthenticatedChannel(tokenJson.access_token, tempRecorder);
+      const existingEntry = getChannelTokenEntry(channel.channelId);
 
-      const sessionId = crypto.randomBytes(24).toString('hex');
-      writeStoredTokens({
-        sessionId,
+      saveChannelTokenEntry(channel.channelId, {
         access_token: tokenJson.access_token,
-        refresh_token: tokenJson.refresh_token || '',
+        refresh_token: tokenJson.refresh_token || existingEntry?.refresh_token || '',
         expires_at: Date.now() + Number(tokenJson.expires_in || 3600) * 1000,
         scope: tokenJson.scope || READ_ONLY_SCOPES.join(' '),
         channel,
-        updatedAt: new Date().toISOString()
+        needsReconnect: false
       });
-      responseCache.clear();
-      res.writeHead(302, {
-        Location: `${ALLOWED_ORIGIN}/?route=settings&auth=connected`,
-        'Set-Cookie': `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`
+
+      upsertChannel({
+        ...channel,
+        connected: true,
+        needsReconnect: false
       });
+      setSelectedChannelId(channel.channelId);
+      clearChannelCache(channel.channelId);
+
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/` });
       return res.end();
     } catch {
-      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/?route=settings&auth=error` });
+      res.writeHead(302, { Location: `${ALLOWED_ORIGIN}/` });
       return res.end();
     }
   }
 
-  // 3b. Disconnect / Clear HttpOnly Session & Server Tokens
+  // 3b. Disconnect Per Channel (only when explicitly triggered by user after confirm dialog)
   if (
     req.method === 'POST' &&
-    (url.pathname === '/auth/logout' || url.pathname === '/api/auth/disconnect')
+    (url.pathname === '/api/channels/disconnect' ||
+      url.pathname === '/auth/logout' ||
+      url.pathname === '/api/auth/disconnect')
   ) {
-    deleteStoredTokens();
-    responseCache.clear();
-    return sendJson(
-      res,
-      200,
-      { ok: true, connected: false, message: 'Disconnected Google OAuth.' },
-      {
-        'Set-Cookie': `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
-      }
-    );
+    const body = await readJsonBody(req).catch(() => ({}));
+    const targetId = String(body.channelId || getSelectedChannelId()).trim();
+    if (targetId) {
+      removeChannelTokenEntry(targetId);
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      disconnectedChannelId: targetId,
+      selectedChannelId: getSelectedChannelId(),
+      channels: listChannels(),
+      message: 'Disconnected channel.'
+    });
   }
 
-  // 4. Server-Side LLMProvider Proxy (Titles, Coach, Scripts, Comment Replies, Daily Ideas)
+  // 4a. Server-Side LLMProvider Test Call
+  if (req.method === 'POST' && url.pathname === '/api/llm/test') {
+    const cfg = getLlmConfig();
+    if (!cfg.configured) {
+      llmRuntimeState.verified = false;
+      llmRuntimeState.lastError = cfg.error;
+      return sendJson(res, 503, {
+        ok: false,
+        verified: false,
+        needsProvider: true,
+        error: cfg.error
+      });
+    }
+
+    try {
+      const result = await callLlmProvider({
+        userPrompt: 'Reply with OK.',
+        disableReasoning: true,
+        maxTokensOverride: 16
+      });
+      llmRuntimeState.verified = true;
+      llmRuntimeState.testedAt = new Date().toISOString();
+      llmRuntimeState.lastError = '';
+      return sendJson(res, 200, {
+        ok: true,
+        verified: true,
+        mode: 'Live',
+        model: result.model,
+        callsToday: result.callsToday,
+        dailyCap: result.dailyCap
+      });
+    } catch (err) {
+      const status = Number(err?.status || 502);
+      if (!err?.capHit) {
+        llmRuntimeState.verified = false;
+      }
+      llmRuntimeState.lastError = String(err?.message || 'LLM test call failed.');
+      return sendJson(res, status, {
+        ok: false,
+        verified: llmRuntimeState.verified,
+        capHit: Boolean(err?.capHit),
+        needsProvider: Boolean(err?.needsProvider),
+        error: llmRuntimeState.lastError
+      });
+    }
+  }
+
+  // Helper for resolving active channel and token
+  async function resolveActiveChannelContext(reqUrl) {
+    const requestedId = String(reqUrl.searchParams.get('channelId') || '').trim();
+    const channelId = requestedId || getSelectedChannelId();
+    const channel = getChannel(channelId);
+    if (!channelId || !channel) {
+      return { channelId: '', channel: null, token: null, error: 'No channel connected.' };
+    }
+    try {
+      const token = await getValidAccessTokenForChannel(channelId);
+      return { channelId, channel, token, error: token ? '' : 'Channel disconnected.' };
+    } catch (err) {
+      return {
+        channelId,
+        channel: getChannel(channelId),
+        token: null,
+        error: String(err?.message || 'OAuth session expired.'),
+        needsReconnect: true
+      };
+    }
+  }
+
+  // 1. COMPETITORS + NICHE LIST (per channel, stored in SQLite)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/competitors') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel) {
+      return sendJson(res, 200, { connected: false, competitors: [] });
+    }
+    const ownSubs = Number(channel.subscribers || 0);
+    const list = listNicheChannels(channelId).map((c) => {
+      const verdict = computeCompetitorVerdict(ownSubs, c.subscribers);
+      return {
+        ...c,
+        verdictStatus: verdict.status,
+        verdictText: verdict.text
+      };
+    });
+    return sendJson(res, 200, {
+      connected: true,
+      channelId,
+      ownSubscribers: ownSubs,
+      competitors: list
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/youtube/competitors') {
+    const { channelId, channel, token, error } = await resolveActiveChannelContext(url);
+    if (!channelId || !token) {
+      return sendJson(res, 401, { ok: false, error: error || 'Connect a channel first.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const rawHandle = String(body.handle || '').trim();
+    if (!rawHandle) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a channel @handle.' });
+    }
+
+    try {
+      assertQuotaAvailable(3);
+      const recorder = makeQuotaRecorder(channelId);
+      const { competitor, videos } = await fetchLiveCompetitorChannel(token, rawHandle, recorder);
+      upsertNicheChannel(channelId, competitor, videos);
+      // Clear cached outliers & similar channels for this channel
+      setChannelCache(channelId, 'outliers:v1', null, 0);
+      setChannelCache(channelId, 'similar:v1', null, 0);
+
+      const ownSubs = Number(channel?.subscribers || 0);
+      const verdict = computeCompetitorVerdict(ownSubs, competitor.subscribers);
+      const list = listNicheChannels(channelId).map((c) => {
+        const v = computeCompetitorVerdict(ownSubs, c.subscribers);
+        return { ...c, verdictStatus: v.status, verdictText: v.text };
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        channelId,
+        entry: { ...competitor, verdictStatus: verdict.status, verdictText: verdict.text },
+        competitors: list
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 400), {
+        ok: false,
+        error: String(err?.message || 'Channel lookup failed.')
+      });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/youtube/competitors/remove') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    const body = await readJsonBody(req).catch(() => ({}));
+    const compId = String(body.competitorChannelId || body.id || '').trim();
+    if (channelId && compId) {
+      removeNicheChannel(channelId, compId);
+    }
+    const ownSubs = Number(channel?.subscribers || 0);
+    const list = listNicheChannels(channelId).map((c) => {
+      const v = computeCompetitorVerdict(ownSubs, c.subscribers);
+      return { ...c, verdictStatus: v.status, verdictText: v.text };
+    });
+    return sendJson(res, 200, { ok: true, competitors: list });
+  }
+
+  // 2. OUTLIERS (per channel, top 20 over 90 days, filtered by format profile)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/outliers') {
+    const { channelId, channel, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel) {
+      return sendJson(res, 200, { connected: false, nicheCount: 0, outliers: [] });
+    }
+    const nicheList = listNicheChannels(channelId);
+    const force = url.searchParams.get('force') === '1';
+
+    // Refresh any niche channel whose videos haven't been refreshed in 6 hours
+    if (token && nicheList.length > 0) {
+      const recorder = makeQuotaRecorder(channelId);
+      for (const nc of nicheList) {
+        const ageMs = Date.now() - new Date(nc.updatedAt || 0).getTime();
+        if (!force && ageMs < CACHE_TTL_MS) continue;
+        try {
+          assertQuotaAvailable(2);
+          if (nc.uploadsPlaylistId) {
+            const vids = await fetchUploadsVideos(token, nc.uploadsPlaylistId, recorder, 30);
+            const cutoff28d = Date.now() - 28 * 86400 * 1000;
+            const uploads28d = vids.filter((v) => new Date(v.publishedAt).getTime() >= cutoff28d).length;
+            const medianViews = computeMedianViews(vids);
+            upsertNicheChannel(
+              channelId,
+              {
+                ...nc,
+                uploads28d,
+                medianViews
+              },
+              vids
+            );
+          }
+        } catch {
+          // Keep existing stored videos if quota or network fails
+        }
+      }
+    }
+
+    const outliers = getStoredOutliers(channelId, channel.formatProfile);
+    return sendJson(res, 200, {
+      connected: true,
+      channelId,
+      formatProfile: channel.formatProfile,
+      nicheCount: nicheList.length,
+      outliers
+    });
+  }
+
+  // 3. TRENDING (videos.list chart=mostPopular, Category 28 for channel 1; 24/1 + AU/US for shorts)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/trending') {
+    const { channelId, channel, token, error } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel || !token) {
+      return sendJson(res, 200, { connected: false, items: [], error });
+    }
+    const reqCategory = url.searchParams.get('categoryId') || channel.categoryId;
+    const reqRegion = url.searchParams.get('regionCode') || channel.regionCode || 'US';
+
+    if (reqCategory !== channel.categoryId || reqRegion !== channel.regionCode) {
+      updateChannelProfile(channelId, { categoryId: reqCategory, regionCode: reqRegion });
+    }
+
+    const updatedChannel = getChannel(channelId);
+    const cacheKey = `trending:${updatedChannel.formatProfile}:${updatedChannel.categoryId}:${updatedChannel.regionCode}`;
+    const cached = getChannelCache(channelId, cacheKey);
+    const recorder = makeQuotaRecorder(channelId);
+
+    if (cached) {
+      recorder('youtube.videos.list (mostPopular)', 0, true);
+      return sendJson(res, 200, { ...cached, connected: true, cached: true });
+    }
+
+    try {
+      assertQuotaAvailable(2);
+      const live = await fetchLiveTrendingPayload(
+        token,
+        {
+          formatProfile: updatedChannel.formatProfile,
+          categoryId: updatedChannel.categoryId,
+          regionCode: updatedChannel.regionCode
+        },
+        recorder
+      );
+      setChannelCache(channelId, cacheKey, live);
+      return sendJson(res, 200, { ...live, connected: true, channelId });
+    } catch (err) {
+      return sendJson(res, 200, {
+        connected: true,
+        channelId,
+        formatProfile: updatedChannel.formatProfile,
+        categoryId: updatedChannel.categoryId,
+        regionCode: updatedChannel.regionCode,
+        items: [],
+        error: String(err?.message || 'Failed to load trending videos.')
+      });
+    }
+  }
+
+  // 4. SIMILAR CHANNELS (Derived from niche channels' brandingSettings featured channels)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/similar-channels') {
+    const { channelId, channel, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel || !token) {
+      return sendJson(res, 200, { connected: false, channels: [] });
+    }
+    const nicheList = listNicheChannels(channelId);
+    if (nicheList.length === 0) {
+      return sendJson(res, 200, {
+        connected: true,
+        channelId,
+        nicheCount: 0,
+        channels: []
+      });
+    }
+
+    const cacheKey = `similar:v1:${nicheList.map((n) => n.competitorChannelId).join(',')}`;
+    const cached = getChannelCache(channelId, cacheKey);
+    const recorder = makeQuotaRecorder(channelId);
+
+    if (cached) {
+      recorder('youtube.channels.list (similar)', 0, true);
+      return sendJson(res, 200, { ...cached, connected: true, cached: true });
+    }
+
+    try {
+      assertQuotaAvailable(2);
+      const discovered = await fetchLiveSimilarChannels(token, nicheList, channelId, recorder);
+      const payload = {
+        channelId,
+        nicheCount: nicheList.length,
+        channels: discovered
+      };
+      setChannelCache(channelId, cacheKey, payload);
+      return sendJson(res, 200, { ...payload, connected: true });
+    } catch (err) {
+      return sendJson(res, 200, {
+        connected: true,
+        channelId,
+        nicheCount: nicheList.length,
+        channels: [],
+        error: String(err?.message || 'Could not resolve similar channels.')
+      });
+    }
+  }
+
+  // 5. KEYWORDS (Autocomplete suggestions + search.list top 10, max 50/day globally)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/keywords') {
+    const { channelId } = await resolveActiveChannelContext(url);
+    const counters = getDailyCounters();
+    return sendJson(res, 200, {
+      channelId,
+      searchListRemaining: counters.searchListRemaining,
+      searchListCap: SEARCH_LIST_DAILY_CAP,
+      items: listChannelKeywords(channelId)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/youtube/keywords') {
+    const { channelId, token, error } = await resolveActiveChannelContext(url);
+    if (!channelId || !token) {
+      return sendJson(res, 401, { ok: false, error: error || 'Connect a YouTube channel first.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const query = String(body.keyword || body.q || '').trim();
+    if (!query) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a keyword to research.' });
+    }
+
+    const cacheKey = `kw:${query.toLowerCase()}`;
+    const cached = getChannelCache(channelId, cacheKey);
+    const recorder = makeQuotaRecorder(channelId);
+
+    if (cached) {
+      recorder('youtube.search.list', 0, true);
+      const counters = getDailyCounters();
+      return sendJson(res, 200, {
+        ok: true,
+        cached: true,
+        result: cached,
+        items: listChannelKeywords(channelId),
+        searchListRemaining: counters.searchListRemaining,
+        searchListCap: SEARCH_LIST_DAILY_CAP
+      });
+    }
+
+    try {
+      assertQuotaAvailable(102, { isSearchList: true });
+      const analysis = await fetchLiveKeywordAnalysis(token, query, recorder);
+      saveKeywordResult(channelId, analysis);
+      setChannelCache(channelId, cacheKey, analysis);
+      const counters = getDailyCounters();
+      return sendJson(res, 200, {
+        ok: true,
+        result: analysis,
+        items: listChannelKeywords(channelId),
+        searchListRemaining: counters.searchListRemaining,
+        searchListCap: SEARCH_LIST_DAILY_CAP
+      });
+    } catch (err) {
+      const counters = getDailyCounters();
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Keyword analysis failed.'),
+        items: listChannelKeywords(channelId),
+        searchListRemaining: counters.searchListRemaining,
+        searchListCap: SEARCH_LIST_DAILY_CAP
+      });
+    }
+  }
+
+  // 6. DAILY IDEAS (Scoped strictly to active channel's outliers, trending, own stats & format profile)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/ideas') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    return sendJson(res, 200, {
+      channelId,
+      formatProfile: channel?.formatProfile || 'longform',
+      ideas: listChannelIdeas(channelId)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/youtube/ideas/generate') {
+    const { channelId, channel, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a channel first.' });
+    }
+
+    const formatProfile = channel.formatProfile;
+    const outliers = getStoredOutliers(channelId, formatProfile).slice(0, 6);
+    const trendingCacheKey = `trending:${formatProfile}:${channel.categoryId}:${channel.regionCode}`;
+    let trendingItems = getChannelCache(channelId, trendingCacheKey)?.items || [];
+    if (trendingItems.length === 0 && token) {
+      try {
+        assertQuotaAvailable(2);
+        const tr = await fetchLiveTrendingPayload(
+          token,
+          {
+            formatProfile,
+            categoryId: channel.categoryId,
+            regionCode: channel.regionCode
+          },
+          makeQuotaRecorder(channelId)
+        );
+        setChannelCache(channelId, trendingCacheKey, tr);
+        trendingItems = tr.items || [];
+      } catch {
+        trendingItems = [];
+      }
+    }
+
+    const todayCached = getChannelCache(channelId, 'yt:today');
+    const ownVideos = Array.isArray(todayCached?.videos) ? todayCached.videos.slice(0, 6) : [];
+
+    // Candidate source videos (strictly from this channel's outliers, trending, or own uploads)
+    const sourceCandidates = [
+      ...outliers.map((o) => ({
+        videoId: o.videoId,
+        title: o.title,
+        thumbnailUrl: o.thumbnailUrl,
+        tag: `Outlier ${o.outlierScore}× (${o.channelHandle})`
+      })),
+      ...trendingItems.slice(0, 5).map((t) => ({
+        videoId: t.videoId,
+        title: t.title,
+        thumbnailUrl: t.thumbnailUrl,
+        tag: `Trending (${t.channelTitle})`
+      })),
+      ...ownVideos.map((v) => ({
+        videoId: v.id || v.videoId,
+        title: v.title,
+        thumbnailUrl: v.thumbnailUrl,
+        tag: `Own upload (${v.views} views)`
+      }))
+    ].filter((s) => s.videoId && s.title);
+
+    if (sourceCandidates.length === 0) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: 'Load Today, Outliers, or Trending for this channel first so ideas can cite real source videos.'
+      });
+    }
+
+    const sourcesPromptBlock = sourceCandidates
+      .slice(0, 10)
+      .map(
+        (s, idx) =>
+          `[${idx + 1}] videoId="${s.videoId}" | "${s.title}" | ${s.tag}`
+      )
+      .join('\n');
+
+    const nicheDesc = channel.nicheContext || 'this YouTube channel audience';
+    const ownStatsLine = `Channel: ${channel.title} (${channel.handle}) | Profile: ${formatProfile} | Niche: ${nicheDesc} | Subscribers: ${channel.subscribers} | Median Views: ${channel.medianViews}`;
+
+    const userPrompt =
+      formatProfile === 'shorts'
+        ? `${ownStatsLine}
+Source Videos (outliers, trending, own uploads):
+${sourcesPromptBlock}
+
+Task: Propose 3 high-retention YouTube Shorts concepts tailored to this channel's niche (${nicheDesc}).
+Each idea MUST cite one source videoId from the list above.
+Keep every sentence 12 words or fewer.
+Return ONLY a JSON array of 3 objects:
+[{"title":"...","hookLine":"max 12 words","beats":["Beat 1 max 12 words","Beat 2 max 12 words","Beat 3 max 12 words"],"punchline":"max 12 words","sourceVideoId":"exact videoId from list"}]`
+        : `${ownStatsLine}
+Source Videos (outliers, trending, own uploads):
+${sourcesPromptBlock}
+
+Task: Propose 3 high-impact long-form video ideas tailored to this channel's niche (${nicheDesc}).
+Each idea MUST cite one source videoId from the list above.
+Keep every sentence 12 words or fewer.
+Return ONLY a JSON array of 3 objects:
+[{"title":"...","reason":"max 12 words why this wins now","sourceVideoId":"exact videoId from list"}]`;
+
+    try {
+      const llmRes = await callLlmProvider({ userPrompt, disableReasoning: true });
+      let parsed = [];
+      try {
+        const match = llmRes.content.match(/\[[\s\S]*\]/);
+        if (match) {
+          const arr = JSON.parse(match[0]);
+          if (Array.isArray(arr)) parsed = arr;
+        }
+      } catch {
+        parsed = [];
+      }
+
+      const clampWords = (str, maxW = 12) =>
+        String(str || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter(Boolean)
+          .slice(0, maxW)
+          .join(' ');
+
+      const ideas = [0, 1, 2].map((idx) => {
+        const raw = parsed[idx] || {};
+        const matchedSource =
+          sourceCandidates.find((s) => s.videoId === raw.sourceVideoId) ||
+          sourceCandidates[idx % sourceCandidates.length];
+        const vidId = matchedSource.videoId;
+        const beats = Array.isArray(raw.beats)
+          ? raw.beats.slice(0, 3).map((b) => clampWords(b, 12))
+          : formatProfile === 'shorts'
+            ? [
+                'Open immediately on the central tension or surprise.',
+                'Escalate the stakes with one clear visual reveal.',
+                'Deliver a crisp payoff that rewards rewatching.'
+              ]
+            : [];
+
+        return {
+          id: `idea-${Date.now()}-${idx + 1}`,
+          channelId,
+          formatProfile,
+          title: String(raw.title || `Concept inspired by ${matchedSource.title}`).trim().slice(0, 90),
+          hookLine:
+            formatProfile === 'shorts'
+              ? clampWords(raw.hookLine || 'Wait until you see how this plays out.', 12)
+              : '',
+          beats,
+          punchline:
+            formatProfile === 'shorts'
+              ? clampWords(raw.punchline || 'The unexpected payoff flips the opening setup.', 12)
+              : '',
+          reason:
+            formatProfile === 'longform'
+              ? clampWords(raw.reason || 'High outlier multiplier in your channel topic cluster.', 12)
+              : '',
+          sourceVideoId: vidId,
+          sourceVideoTitle: matchedSource.title,
+          sourceVideoUrl: `https://www.youtube.com/watch?v=${vidId}`,
+          sourceThumbnailUrl: matchedSource.thumbnailUrl || `https://i.ytimg.com/vi/${vidId}/mqdefault.jpg`
+        };
+      });
+
+      saveChannelIdeas(channelId, ideas);
+      return sendJson(res, 200, {
+        ok: true,
+        mode: 'Live',
+        model: llmRes.model,
+        formatProfile,
+        ideas
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 502), {
+        ok: false,
+        needsProvider: Boolean(err?.needsProvider),
+        capHit: Boolean(err?.capHit),
+        error: String(err?.message || 'Failed to generate daily ideas.')
+      });
+    }
+  }
+
+  // 7. TITLES (Scoped strictly to active channel, scored 0-100 per format profile)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/titles') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    return sendJson(res, 200, {
+      channelId,
+      formatProfile: channel?.formatProfile || 'longform',
+      titles: listChannelTitles(channelId)
+    });
+  }
+
+  // 8. THUMBNAILS (Critique only, longform channels, reads YOULYX_VISION_MODEL from .env, cap 20/day)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/thumbnails') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    const vCfg = getVisionConfig();
+    const counters = getDailyCounters();
+    return sendJson(res, 200, {
+      channelId,
+      formatProfile: channel?.formatProfile || 'longform',
+      critiqueEnabled: (channel?.formatProfile || 'longform') === 'longform',
+      visionConfigured: vCfg.configured,
+      visionModel: vCfg.model,
+      visionError: vCfg.error,
+      visionCallsUsed: counters.visionCallsUsed,
+      visionDailyCap: VISION_DAILY_CAP,
+      visionCallsRemaining: counters.visionCallsRemaining,
+      critiques: getThumbnailCritiques(channelId)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/youtube/thumbnails/critique') {
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a channel first.' });
+    }
+    if (channel.formatProfile === 'shorts') {
+      return sendJson(res, 400, {
+        ok: false,
+        error: 'Thumbnail critique is off for Shorts channels.'
+      });
+    }
+
+    const body = await readJsonBody(req).catch(() => ({}));
+    const videoId = String(body.videoId || '').trim();
+    const videoTitle = String(body.videoTitle || 'Channel Video').trim();
+    const thumbnailUrl =
+      String(body.thumbnailUrl || '').trim() ||
+      (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : '');
+
+    if (!videoId || !thumbnailUrl) {
+      return sendJson(res, 400, { ok: false, error: 'Select one of your channel thumbnails first.' });
+    }
+
+    try {
+      const result = await callVisionCritique({ thumbnailUrl, videoTitle });
+      const critique = {
+        videoId,
+        videoTitle,
+        thumbnailUrl,
+        model: result.model,
+        bullets: result.bullets,
+        createdAt: new Date().toISOString()
+      };
+      saveThumbnailCritique(channelId, critique);
+      return sendJson(res, 200, {
+        ok: true,
+        critique,
+        critiques: getThumbnailCritiques(channelId),
+        visionCallsUsed: result.callsToday,
+        visionDailyCap: result.dailyCap,
+        visionCallsRemaining: result.remainingToday
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 502), {
+        ok: false,
+        needsProvider: Boolean(err?.needsProvider),
+        capHit: Boolean(err?.capHit),
+        error: String(err?.message || 'Thumbnail critique failed.')
+      });
+    }
+  }
+
+  // 4b. Server-Side LLMProvider Proxy (Titles, Scripts, Coach — strictly scoped to active channel)
   if (req.method === 'POST' && url.pathname === '/api/llm/generate') {
+    const cfg = getLlmConfig();
+    if (!cfg.configured) {
+      return sendJson(res, 503, {
+        mode: 'Not configured',
+        needsProvider: true,
+        error: cfg.error
+      });
+    }
+
+    const { channelId, channel } = await resolveActiveChannelContext(url);
+    const formatProfile = channel?.formatProfile || 'longform';
     const body = await readJsonBody(req).catch(() => ({}));
     const task = String(body.task || 'coach');
-    const llmMode = body.mode === 'deep' ? 'deep' : 'fast';
     const prompt = String(body.prompt || '').slice(0, 2000);
     const context = body.context && typeof body.context === 'object' ? body.context : {};
-    const demoMode = Boolean(body.demoMode);
-    const kw = String(context.keyword || '').trim().toLowerCase();
-    const seed = Number(context.seed || 0);
-    const voiceKey = context.voice ? `:v=${String(context.voice).trim().toLowerCase()}` : '';
-    const commentKey = context.commentId ? `:c=${String(context.commentId).trim()}` : '';
-    const cacheKey = `llm:${task}:${llmMode}:${prompt}${kw ? `:kw=${kw}` : ''}${voiceKey}${commentKey}${seed ? `:s=${seed}` : ''}`;
+    const kw = String(context.keyword || '').trim();
+    const format = String(context.format || (formatProfile === 'shorts' ? 'Shorts' : 'Long-form')).trim();
+    const maxDurationSec = Number(context.maxDurationSeconds || 0);
 
-    const cachedLlm = getCached(cacheKey);
-    if (cachedLlm) {
-      recordQuota(`llm.${task}`, 0, true);
-      return sendJson(res, 200, { ...cachedLlm, cached: true });
-    }
+    // Ensure LLM context uses ONLY the active channel's data
+    const todayCached = channelId ? getChannelCache(channelId, 'yt:today') : null;
+    const channelVideos = Array.isArray(todayCached?.videos) ? todayCached.videos.slice(0, 8) : [];
+    const videoLines = channelVideos
+      .map((v) => `- "${String(v.title || '').slice(0, 100)}" (${Number(v.views || 0).toLocaleString('en-US')} views)`)
+      .join('\n');
 
-    const apiKey = process.env.YOULYX_LLM_API_KEY;
-    const fastModel = process.env.YOULYX_LLM_MODEL || 'gemini-2.5-flash';
-    const deepModel = process.env.YOULYX_LLM_DEEP_MODEL || 'gemini-2.5-pro';
-    const model = llmMode === 'deep' ? deepModel : fastModel;
+    const channelBlock = [
+      channel ? `Channel: ${channel.title} (${channel.handle})` : 'Connected YouTube channel',
+      channel ? `Format profile: ${formatProfile} | Niche: ${channel.nicheContext}` : '',
+      videoLines ? `This channel's recent videos:\n${videoLines}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-    if (apiKey && !demoMode) {
-      try {
-        const ctxSummary = context.handle
-          ? `Channel ${context.handle}: Score ${context.score ?? 86}, 7d views ${context.views7d || '174.2K'}, subs ${context.subsDelta7d || '+1,140'}, CTR ${context.ctr || '6.4%'}, AVD ${context.avd || '07:42'}, VPH ${context.vph || 418}. Videos: ${(context.videos || []).map((v) => `${v.title} (${v.views}, ${v.status})`).join('; ')}.`
-          : 'Channel @creatorlab (AI & tech education): Score 86, 7d views 174.2K, +1,140 subs, 6.4% CTR, 07:42 AVD, 418 VPH.';
+    const disableReasoning = task === 'titles' || task === 'daily-ideas' || task === 'ideas';
 
-        if (task === 'titles') {
-          const titlePrompt = `Youlyx AI Title Studio. ${ctxSummary}
-Generate exactly 10 high-CTR YouTube titles for topic "${prompt}"${kw ? ` targeting keyword "${kw}"` : ''}.
-Rules:
-- Keep acronyms and proper nouns uppercase/properly cased (MCP, AI, LLM, API, M4, Claude, Cursor). Never write "Mcp" or "Ai".
-- Weave the target concept naturally once per title; never paste the raw keyword string verbatim if it sounds robotic.
-- Keep every title <= 64 characters. Mix angles: How-To, Curiosity, Benchmark, Contrarian.
-Return ONLY a JSON array of 10 objects: [{"title":"...","angle":"How-To|Curiosity|Benchmark|Contrarian"}].`;
-          const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-          const resp = await fetch(geminiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: titlePrompt }] }]
-            })
-          });
-          if (resp.ok) {
-            const data = await resp.json();
-            const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            const validAngles = ['How-To', 'Curiosity', 'Benchmark', 'Contrarian'];
-            let parsed = [];
-            try {
-              const jsonMatch = rawText.match(/\[[\s\S]*\]/);
-              if (jsonMatch) {
-                const arr = JSON.parse(jsonMatch[0]);
-                if (Array.isArray(arr)) {
-                  parsed = arr
-                    .map((item, idx) => ({
-                      title: String(item?.title || item || '').trim().slice(0, 90),
-                      angle: validAngles.includes(item?.angle) ? item.angle : validAngles[idx % 4]
-                    }))
-                    .filter((item) => item.title);
-                }
-              }
-            } catch {
-              // Fall through to line extraction
-            }
-            if (!parsed.length) {
-              parsed = rawText
-                .split('\n')
-                .map((l) => l.replace(/^[-*•\d.)\s"]+/, '').replace(/"$/, '').trim())
-                .filter(Boolean)
-                .map((t, idx) => ({ title: t.slice(0, 90), angle: validAngles[idx % 4] }));
-            }
-            if (parsed.length > 0) {
-              const fallback = buildDemoTitles(prompt, context);
-              const seen = new Set(parsed.map((p) => p.title.toLowerCase()));
-              for (const fb of fallback.titles) {
-                if (parsed.length >= 10) break;
-                if (!seen.has(fb.title.toLowerCase())) {
-                  parsed.push(fb);
-                  seen.add(fb.title.toLowerCase());
-                }
-              }
-              const titles = parsed.slice(0, 10);
-              const payload = {
-                mode: 'Live API',
-                llmMode,
-                model,
-                headline: `10 AI titles for "${prompt}"`,
-                titles,
-                bullets: titles.slice(0, 3).map((t) => t.title),
-                nextRoute: 'video-seo',
-                nextLabel: 'Use in Video SEO →',
-                text: titles.map((t) => t.title).join(' | ')
-              };
-              setCached(cacheKey, payload);
-              recordQuota('llm.titles', 5, false);
-              return sendJson(res, 200, payload);
-            }
-          }
-        } else if (task === 'comment_reply') {
-          const voice = ['direct', 'friendly', 'concise'].includes(String(context.voice))
-            ? String(context.voice)
-            : 'direct';
-          const voiceGuide = {
-            direct: 'Direct & Practical: crisp, builder-to-builder answer with concrete next step or repo pointer.',
-            friendly: 'Friendly Builder: warm, appreciative, encouraging creator tone while staying helpful.',
-            concise: 'Short & Crisp: ultra-tight 1-sentence answer under 18 words.'
-          }[voice];
-          const toneLabel = {
-            direct: 'Direct & Practical',
-            friendly: 'Friendly Builder',
-            concise: 'Short & Crisp'
-          }[voice];
-          const replyPrompt = `You are @creatorlab replying to a YouTube comment on "${String(context.videoTitle || 'your video')}".
-Tone: ${voiceGuide}
-Viewer (${String(context.author || '@viewer')}): "${prompt}"
-Rules:
-- Max 2 short sentences (under 36 words total).
-- Sound like a real AI/dev educator, never robotic.
-- No markdown, no quotes, no hashtags.
-Return ONLY the reply text.`;
-          const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-          const resp = await fetch(geminiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: replyPrompt }] }]
-            })
-          });
-          if (resp.ok) {
-            const data = await resp.json();
-            const reply = String(data?.candidates?.[0]?.content?.parts?.[0]?.text || '')
-              .replace(/^["'\s]+|["'\s]+$/g, '')
-              .slice(0, 480);
-            if (reply) {
-              const payload = {
-                mode: 'Live API',
-                llmMode,
-                model,
-                voice,
-                toneLabel,
-                reply,
-                text: reply
-              };
-              setCached(cacheKey, payload);
-              recordQuota('llm.comment_reply', 3, false);
-              return sendJson(res, 200, payload);
-            }
-          }
-        } else {
-          const brevityRule =
-            llmMode === 'deep'
-              ? 'Provide 5 concise diagnostic bullets (max 12 words per bullet) and 1 headline.'
-              : 'Provide 3 crisp action bullets (max 12 words per bullet) and 1 headline.';
-          const fullPrompt = `Youlyx AI Coach (${llmMode.toUpperCase()} mode). ${ctxSummary}\n${brevityRule}\nUser request: ${prompt}`;
-
-          const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-          const resp = await fetch(geminiUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: fullPrompt }] }]
-            })
-          });
-          if (resp.ok) {
-            const data = await resp.json();
-            const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            const lines = text
-              .split('\n')
-              .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
-              .filter(Boolean);
-            const headline = lines[0] || `AI Coach (${llmMode === 'deep' ? 'Deep' : 'Fast'})`;
-            const bullets = (lines.length > 1 ? lines.slice(1) : [text]).slice(0, llmMode === 'deep' ? 6 : 3);
-            const payload = {
-              mode: 'Live API',
-              llmMode,
-              model,
-              headline,
-              bullets,
-              nextRoute: 'video-seo',
-              nextLabel: 'Open Video SEO →',
-              text
-            };
-            setCached(cacheKey, payload);
-            recordQuota(`llm.${task}`, llmMode === 'deep' ? 10 : 5, false);
-            return sendJson(res, 200, payload);
-          }
-        }
-      } catch {
-        // Fallback cleanly to Demo Mode
-      }
-    }
-
-    const demoReply = buildDemoLlmReply(task, prompt, llmMode, context);
-    const fallbackPayload = {
-      mode: 'Demo Mode',
-      llmMode,
-      model: `${model} (Demo Fallback)`,
-      ...demoReply
-    };
-    setCached(cacheKey, fallbackPayload);
-    recordQuota(`llm.${task} (demo)`, 0, false);
-    return sendJson(res, 200, fallbackPayload);
-  }
-
-  // 5. Server-Side ImageProvider Proxy (Thumbnail generation & iteration)
-  if (req.method === 'POST' && url.pathname === '/api/image/generate') {
-    const body = await readJsonBody(req).catch(() => ({}));
-    const prompt = String(body.prompt || 'AI coding workflow thumbnail').slice(0, 500);
-    const title = String(body.title || prompt).slice(0, 120);
-    const styleId = ['tech-contrast', 'split-proof', 'face-metric', 'minimal-bold'].includes(body.styleId)
-      ? body.styleId
-      : 'tech-contrast';
-    const mode = body.mode === 'refine' ? 'refine' : 'generate';
-    const instruction = String(body.instruction || '').slice(0, 300);
-    const hookText = String(body.hookText || '').slice(0, 40);
-    const iteration = Number(body.iteration || 1);
-    const adjustments = body.adjustments && typeof body.adjustments === 'object' ? body.adjustments : {};
-    const demoMode = Boolean(body.demoMode);
-    const adjKey = JSON.stringify({
-      contrastBoost: Number(adjustments.contrastBoost || 0),
-      faceZoom: Number(adjustments.faceZoom || 0),
-      textScale: Number(adjustments.textScale || 0),
-      declutter: Number(adjustments.declutter || 0)
-    });
-    const cacheKey = `img:${mode}:${styleId}:${prompt}:${hookText}:${instruction}:${iteration}:${adjKey}`;
-
-    const cachedImg = getCached(cacheKey);
-    if (cachedImg) {
-      recordQuota(mode === 'refine' ? 'image.refine' : 'image.generate', 0, true);
-      return sendJson(res, 200, { ...cachedImg, cached: true });
-    }
-
-    const imageKey = process.env.YOULYX_IMAGE_API_KEY;
-    const imageModel = process.env.YOULYX_IMAGE_MODEL || 'imagen-3.0-generate-002';
-    const demoData = buildDemoThumbnailPayload({
-      prompt,
-      title,
-      hookText,
-      styleId,
-      mode,
-      instruction,
-      iteration,
-      adjustments
-    });
-
-    if (imageKey && !demoMode) {
-      try {
-        const imagenPrompt = instruction
-          ? `YouTube 16:9 high-CTR thumbnail for "${title}". Visual style ${styleId}. Edit: ${instruction}.`
-          : `YouTube 16:9 high-CTR thumbnail for "${title}". Visual style ${styleId}. Bold high contrast, minimal clutter.`;
-        const imgUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(imageModel)}:predict?key=${encodeURIComponent(imageKey)}`;
-        const imgRes = await fetch(imgUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            instances: [{ prompt: imagenPrompt }],
-            parameters: { sampleCount: 1, aspectRatio: '16:9' }
-          })
-        });
-        if (imgRes.ok) {
-          const imgJson = await imgRes.json();
-          const b64 = imgJson?.predictions?.[0]?.bytesBase64Encoded;
-          const mime = imgJson?.predictions?.[0]?.mimeType || 'image/png';
-          if (b64) {
-            const livePayload = {
-              ...demoData,
-              mode: 'Live API',
-              model: imageModel,
-              imageUrl: `data:${mime};base64,${b64}`,
-              generatedAt: new Date().toISOString()
-            };
-            setCached(cacheKey, livePayload);
-            recordQuota(mode === 'refine' ? 'image.refine' : 'image.generate', 5, false);
-            return sendJson(res, 200, livePayload);
-          }
-        }
-      } catch {
-        // Fallback cleanly to Demo Mode
-      }
-    }
-
-    const payload = {
-      ...demoData,
-      mode: imageKey && !demoMode ? 'Live API' : 'Demo Mode',
-      model: imageModel,
-      generatedAt: new Date().toISOString()
-    };
-    setCached(cacheKey, payload);
-    recordQuota(mode === 'refine' ? 'image.refine (demo)' : 'image.generate (demo)', 0, false);
-    return sendJson(res, 200, payload);
-  }
-
-  // 6. Shared Read-Only Live/Demo Handler (server decides from valid OAuth token; ignores client mode query param)
-  async function handleReadOnlyYouTubeRoute(cacheBaseKey, endpointLabel, buildDemo, fetchLive) {
-    const session = getActiveSession(req);
-    if (!session) {
-      const demoCacheKey = `${cacheBaseKey}:demo`;
-      const cachedDemo = getCached(demoCacheKey);
-      if (cachedDemo) {
-        recordQuota(endpointLabel, 0, true);
-        return sendJson(res, 200, { ...cachedDemo, mode: 'Demo', cached: true });
-      }
-      const demoPayload = { ...buildDemo(), mode: 'Demo' };
-      setCached(demoCacheKey, demoPayload);
-      recordQuota(`${endpointLabel} (demo)`, 0, false);
-      return sendJson(res, 200, demoPayload);
-    }
-
-    let token;
     try {
-      token = await getValidAccessToken(req);
-    } catch (err) {
-      const reason = String(err?.message || '').replace(/\s+/g, ' ').trim();
+      if (task === 'titles') {
+        const profileRule =
+          formatProfile === 'shorts'
+            ? 'Every title MUST be 40 characters or less with an immediate story/curiosity hook.'
+            : `Every title MUST be 40 to 70 characters${kw ? ` and place the keyword "${kw}" in the first 3 words` : ''}.`;
+
+        const userPrompt = `${channelBlock}
+
+Task: Generate 8 YouTube titles for topic "${prompt}"${kw ? ` targeting keyword "${kw}"` : ''}.
+${profileRule}
+Return ONLY a JSON array of 8 objects: [{"title":"...","angle":"How-To|Curiosity|Benchmark|Contrarian"}].`;
+        const result = await callLlmProvider({ userPrompt, disableReasoning });
+        const validAngles = ['How-To', 'Curiosity', 'Benchmark', 'Contrarian'];
+        let parsed = [];
+        try {
+          const jsonMatch = result.content.match(/\[[\s\S]*\]/);
+          if (jsonMatch) {
+            const arr = JSON.parse(jsonMatch[0]);
+            if (Array.isArray(arr)) {
+              parsed = arr
+                .map((item, idx) => ({
+                  title: String(item?.title || item || '').trim().slice(0, 90),
+                  angle: validAngles.includes(item?.angle) ? item.angle : validAngles[idx % 4]
+                }))
+                .filter((item) => item.title);
+            }
+          }
+        } catch {
+          // Fall through
+        }
+        if (!parsed.length) {
+          parsed = result.content
+            .split('\n')
+            .map((l) => l.replace(/^[-*•\d.)\s"]+/, '').replace(/",?$/, '').trim())
+            .filter((l) => l.length > 6 && !l.startsWith('{') && !l.startsWith('[') && !l.startsWith(']'))
+            .map((t, idx) => ({ title: t.slice(0, 90), angle: validAngles[idx % 4] }));
+        }
+
+        const scoredTitles = parsed
+          .slice(0, 8)
+          .map((item, idx) => {
+            const scored = scoreTitleForProfile(item.title, formatProfile, kw);
+            return {
+              id: `ttl-${Date.now()}-${idx + 1}`,
+              title: item.title,
+              angle: item.angle,
+              chars: scored.chars,
+              score: scored.score,
+              verdictStatus: scored.verdictStatus,
+              verdictText: scored.verdictText
+            };
+          })
+          .sort((a, b) => b.score - a.score);
+
+        if (channelId) {
+          saveChannelTitles(channelId, prompt, kw, scoredTitles);
+        }
+
+        return sendJson(res, 200, {
+          mode: 'Live',
+          model: result.model,
+          formatProfile,
+          callsToday: result.callsToday,
+          dailyCap: result.dailyCap,
+          headline: `Titles for "${prompt}"`,
+          titles: scoredTitles,
+          bullets: scoredTitles.slice(0, 3).map((t) => t.title)
+        });
+      }
+
+      if (task === 'script') {
+        const effectiveMaxSec = maxDurationSec > 0 ? maxDurationSec : format === 'Shorts' ? 55 : 360;
+        const maxTsLabel = formatSecTs(effectiveMaxSec);
+        const userPrompt = `${channelBlock}
+
+Task: Write a ${format} YouTube script outline for "${prompt}".
+Maximum video length is ${maxTsLabel} (${effectiveMaxSec} seconds). Every timestamp MUST be between 00:00 and ${maxTsLabel}.
+Max 12 words per beat instruction.
+Return ONLY a JSON array of 5 objects: [{"label":"Hook|Problem|Steps|Proof|CTA","time":"MM:SS","text":"concise beat instruction"}].`;
+        const result = await callLlmProvider({ userPrompt, disableReasoning: false });
+        let beats = [];
+        try {
+          const jsonMatch = result.content.match(/\[[\s\S]*\]/);
+          if (jsonMatch) {
+            const arr = JSON.parse(jsonMatch[0]);
+            if (Array.isArray(arr)) {
+              beats = arr
+                .map((b, idx) => {
+                  const sec = Math.min(parseTimestampSec(b?.time || '00:00'), effectiveMaxSec);
+                  return {
+                    id: idx === 0 ? 'hook' : `beat-${idx + 1}`,
+                    label: String(b?.label || `Beat ${idx + 1}`).trim().slice(0, 24),
+                    time: idx === 0 ? '00:00' : formatSecTs(sec),
+                    text: String(b?.text || '').trim().slice(0, 220)
+                  };
+                })
+                .filter((b) => b.text);
+            }
+          }
+        } catch {
+          // Fall through
+        }
+        if (!beats.length) {
+          const lines = result.content
+            .split('\n')
+            .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+            .filter(Boolean)
+            .slice(0, 5);
+          const stepSec = Math.max(1, Math.floor(effectiveMaxSec / Math.max(lines.length, 1)));
+          beats = lines.map((text, idx) => ({
+            id: idx === 0 ? 'hook' : `beat-${idx + 1}`,
+            label: idx === 0 ? 'Hook' : `Beat ${idx + 1}`,
+            time: formatSecTs(Math.min(idx * stepSec, effectiveMaxSec)),
+            text: text.slice(0, 220)
+          }));
+        }
+        beats = beats.map((b, idx) => {
+          const sec = Math.min(parseTimestampSec(b.time), effectiveMaxSec);
+          return {
+            ...b,
+            time: idx === 0 ? '00:00' : formatSecTs(sec)
+          };
+        });
+        return sendJson(res, 200, {
+          mode: 'Live',
+          model: result.model,
+          callsToday: result.callsToday,
+          dailyCap: result.dailyCap,
+          script: {
+            topic: prompt,
+            format,
+            runtime: maxTsLabel,
+            maxDurationSeconds: effectiveMaxSec,
+            beats
+          }
+        });
+      }
+
+      // Default: Command-Palette AI Coach
+      const userPrompt = `${channelBlock}
+
+Task: Answer this creator question with 1 short headline and 3 action bullets (max 12 words per bullet):
+"${prompt}"`;
+      const result = await callLlmProvider({ userPrompt, disableReasoning: false });
+      const lines = result.content
+        .split('\n')
+        .map((l) => l.replace(/^[-*•#\d.)\s]+/, '').trim())
+        .filter(Boolean);
+      const headline = lines[0] || 'AI Coach Answer';
+      const bullets = (lines.length > 1 ? lines.slice(1) : [result.content]).slice(0, 4);
       return sendJson(res, 200, {
-        ...buildDemo(),
-        mode: 'Demo',
-        fallbackNotice: reason && reason.length <= 72
-          ? reason
-          : 'OAuth session invalid — showing Demo data.'
+        mode: 'Live',
+        model: result.model,
+        callsToday: result.callsToday,
+        dailyCap: result.dailyCap,
+        headline,
+        bullets,
+        text: result.content
+      });
+    } catch (err) {
+      const status = Number(err?.status || 502);
+      return sendJson(res, status, {
+        mode: err?.needsProvider ? 'Not configured' : 'Error',
+        needsProvider: Boolean(err?.needsProvider),
+        capHit: Boolean(err?.capHit),
+        error: String(err?.message || 'LLM request failed.')
+      });
+    }
+  }
+
+  // 6. Shared Read-Only Live YouTube Handler (Scoped by channel_id, 6-hour SQLite cache)
+  async function handleLiveYouTubeRoute(cacheBaseKey, endpointLabel, fetchLive, emptyPayload = {}) {
+    const { channelId, channel, token, error, needsReconnect } = await resolveActiveChannelContext(url);
+    if (!channelId || !channel) {
+      return sendJson(res, 200, {
+        ...emptyPayload,
+        mode: 'Disconnected',
+        connected: false,
+        needsProvider: true,
+        error: {
+          status: 401,
+          endpoint: endpointLabel,
+          reason: 'notConnected',
+          message: 'Connect a YouTube channel in Settings to load live data.'
+        }
       });
     }
 
     if (!token) {
-      return sendJson(res, 200, { ...buildDemo(), mode: 'Demo' });
-    }
-
-    const liveCacheKey = `${cacheBaseKey}:live`;
-    const cachedLive = getCached(liveCacheKey);
-    if (cachedLive) {
-      recordQuota(endpointLabel, 0, true);
-      return sendJson(res, 200, { ...cachedLive, mode: 'Live', cached: true });
-    }
-
-    ensureQuotaDay();
-    if (quotaState.usedUnits >= quotaState.dailyLimit) {
       return sendJson(res, 200, {
-        ...buildDemo(),
-        mode: 'Demo',
-        fallbackNotice: 'Daily YouTube quota limit reached — showing Demo data.'
+        ...emptyPayload,
+        channelId,
+        mode: needsReconnect ? 'Needs reconnect' : 'Disconnected',
+        connected: false,
+        needsReconnect: Boolean(needsReconnect),
+        error: {
+          status: 401,
+          endpoint: endpointLabel,
+          reason: 'authExpired',
+          message: error || 'OAuth session expired. Reconnect this channel in Settings.',
+          missingScope: true
+        }
+      });
+    }
+
+    const recorder = makeQuotaRecorder(channelId);
+    const cachedLive = getChannelCache(channelId, cacheBaseKey);
+    if (cachedLive) {
+      recorder(endpointLabel, 0, true);
+      return sendJson(res, 200, {
+        ...cachedLive,
+        channelId,
+        formatProfile: channel.formatProfile,
+        mode: 'Live',
+        connected: true,
+        cached: true
       });
     }
 
     try {
-      const livePayload = { ...(await fetchLive(token, session)), mode: 'Live' };
-      setCached(liveCacheKey, livePayload);
+      assertQuotaAvailable(2);
+      const rawPayload = await fetchLive(token, channel, recorder);
+      const livePayload = {
+        ...rawPayload,
+        channelId,
+        formatProfile: channel.formatProfile,
+        mode: 'Live',
+        connected: true
+      };
+      setChannelCache(channelId, cacheBaseKey, livePayload);
       return sendJson(res, 200, livePayload);
     } catch (err) {
-      const reason = String(err?.message || '').replace(/\s+/g, ' ').trim();
-      const shortNotice = reason && reason.length <= 72
-        ? `${reason} Showing Demo data.`
-        : 'Live YouTube API unavailable — showing Demo data.';
+      const status = Number(err?.status || 500);
+      const reason = String(err?.reason || 'apiError');
+      const detailReason = String(err?.detailReason || '');
+      const message = String(err?.googleMessage || err?.message || 'YouTube API request failed.');
+      const missingScope = Boolean(
+        err?.missingScope ||
+          status === 403 ||
+          reason === 'insufficientPermissions' ||
+          detailReason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT'
+      );
       return sendJson(res, 200, {
-        ...buildDemo(),
-        mode: 'Demo',
-        fallbackNotice: shortNotice
+        ...emptyPayload,
+        channelId,
+        formatProfile: channel.formatProfile,
+        mode: 'Live',
+        connected: true,
+        error: {
+          status,
+          endpoint: err?.endpoint || endpointLabel,
+          reason,
+          detailReason,
+          message,
+          missingScope
+        }
       });
     }
   }
 
-  // 6a. Today Dashboard Endpoint
+  // 6a. Today Dashboard Endpoint (Selected channel only, remembers in server config, includes Velocity vs median)
   if (req.method === 'GET' && url.pathname === '/api/youtube/today') {
-    const buildDemoToday = () => ({
-      mode: 'Demo',
-      channelScore: {
-        score: 86,
-        delta: '+4 vs 7d',
-        verdict: 'Strong Momentum'
-      },
-      vph: {
-        current: 418,
-        baseline: 302,
-        deltaPercent: '+38%',
-        activeVideo: 'I Replaced My Coding Workflow With Local AI Agents',
-        hourlyPoints: [290, 315, 340, 328, 365, 390, 418]
-      },
-      rankedActions: [
-        {
-          id: 'act-title',
-          rank: 1,
-          status: 'fix',
-          verdictText: 'CTR 3.4% (-2.8%)',
-          title: 'Fix title on "MCP Server Guide"',
-          actionLabel: 'Apply AI Title',
-          targetRoute: 'video-seo',
-          fixedTitle: 'Build an MCP Server in 10 Minutes (Zero Boilerplate)'
-        },
-        {
-          id: 'act-comments',
-          rank: 2,
-          status: 'fix',
-          verdictText: '8 Unanswered',
-          title: 'Reply to 8 high-intent viewer comments',
-          actionLabel: 'Reply Now',
-          targetRoute: 'comments'
-        },
-        {
-          id: 'act-post',
-          rank: 3,
-          status: 'good',
-          verdictText: 'Peak Window',
-          title: 'Post Shorts clip Thu 2:00 PM EST',
-          actionLabel: 'Schedule Clip',
-          targetRoute: 'scheduler'
-        }
-      ],
-      alerts: [
-        {
-          id: 'al-spike',
-          type: 'Outlier Spike',
-          status: 'good',
-          badge: '10.9× Outlier Spike',
-          text: '"Local AI Agents" hit 418 VPH (+38% vs baseline).',
-          actionLabel: 'Clip into 2 Shorts',
-          actionId: 'today-alert-spike',
-          targetRoute: 'studio'
-        },
-        {
-          id: 'al-drop',
-          type: 'Sudden Drop',
-          status: 'fix',
-          badge: 'CTR Drop -1.8%',
-          text: '"MCP Server Guide" CTR slipped to 3.4% in 24h.',
-          actionLabel: 'Swap Thumbnail',
-          actionId: 'today-alert-drop',
-          targetRoute: 'thumbnails'
-        },
-        {
-          id: 'al-risk',
-          type: 'Demonetisation Risk',
-          status: 'good',
-          badge: '0 Ad Risks',
-          text: 'All 24 published videos pass ad-safety checks.',
-          actionLabel: 'Scan Draft SEO',
-          actionId: 'today-alert-risk',
-          targetRoute: 'video-seo'
-        }
-      ],
-      kpis: [
-        {
-          id: 'kpi-views',
-          eyebrow: 'VIEWS (7D)',
-          metric: '174.2K',
-          verdict: { status: 'good', text: '+24.8% vs 7d' },
-          title: '36.1K above your 4-week average.',
-          points: [18, 22, 20, 25, 28, 29, 32],
-          actionLabel: 'Open Analytics',
-          targetRoute: 'analytics',
-          details: 'Long-form: 128.4K (74%) · Shorts: 45.8K (26%)'
-        },
-        {
-          id: 'kpi-subs',
-          eyebrow: 'SUBSCRIBERS (7D)',
-          metric: '+1,140',
-          verdict: { status: 'good', text: '+18.2% vs 7d' },
-          title: 'Total channel subscribers: 41,280.',
-          points: [110, 135, 142, 160, 175, 198, 220],
-          actionLabel: 'Top Converters',
-          targetRoute: 'subscribers',
-          details: 'Top converter: "Local AI Agents" (+490 subs)'
-        },
-        {
-          id: 'kpi-ctr',
-          eyebrow: 'IMPRESSION CTR (7D)',
-          metric: '6.4%',
-          verdict: { status: 'good', text: '+0.9% vs 7d' },
-          title: 'Above AI/Tech benchmark (5.2%).',
-          points: [5.4, 5.6, 5.5, 5.9, 6.1, 6.2, 6.4],
-          actionLabel: 'Test Titles',
-          targetRoute: 'titles',
-          details: 'Browse Features CTR: 7.1% · Suggested CTR: 5.3%'
-        },
-        {
-          id: 'kpi-avd',
-          eyebrow: 'AVG VIEW DURATION',
-          metric: '07:42',
-          verdict: { status: 'fix', text: '-14s vs 7d' },
-          title: '54.8% average retention across 14m videos.',
-          points: [485, 478, 472, 468, 465, 460, 462],
-          actionLabel: 'Fix Hook Beat',
-          targetRoute: 'scripts',
-          details: 'First 30s retention: 76% · Mid-video dip at 04:15'
-        }
-      ],
-      weeklyGoals: [
-        {
-          id: 'goal-uploads',
-          eyebrow: 'WEEKLY UPLOADS GOAL',
-          metric: '2 / 3',
-          percent: 67,
-          verdict: { status: 'fix', text: '1 Upload Left' },
-          title: '1 Long-form + 1 Short published this week.',
-          actionLabel: 'Pick Next Idea',
-          targetRoute: 'ideas',
-          details: 'Target cadence: 2 Long-form + 1 Short per week'
-        },
-        {
-          id: 'goal-ctr',
-          eyebrow: 'WEEKLY CTR GOAL',
-          metric: '6.4% / 6.0%',
-          percent: 100,
-          verdict: { status: 'good', text: 'Goal Hit' },
-          title: 'Beating target by +0.4% across 1.9M impressions.',
-          actionLabel: 'View A/B Winner',
-          targetRoute: 'ab-tests',
-          details: 'Winning variant: Terminal Split-Screen (+1.4% lift)'
-        },
-        {
-          id: 'goal-subs',
-          eyebrow: 'WEEKLY SUBS GOAL',
-          metric: '1,140 / 1,500',
-          percent: 76,
-          verdict: { status: 'good', text: '76% On Track' },
-          title: '360 subscribers needed by Sunday 11:59 PM.',
-          actionLabel: 'Boost End Screens',
-          targetRoute: 'video-seo',
-          details: 'Current daily run-rate: +163 subs/day'
-        }
-      ]
-    });
-
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       'yt:today',
       'youtubeAnalytics.today',
-      buildDemoToday,
-      (token, session) => fetchLiveTodayPayload(token, session.channel, recordQuota)
+      async (token, channel, recorder) => {
+        const payload = await fetchLiveTodayPayload(token, channel, recorder);
+        const updatedCh = upsertChannel({
+          ...channel,
+          ...(payload.channel || {}),
+          channelId: channel.channelId
+        });
+        if (shouldTakeChannelSnapshot(channel.channelId) && Array.isArray(payload.videos)) {
+          recordVideoSnapshots(channel.channelId, payload.videos);
+        }
+        const velocityCard = computeChannelVelocityCard(
+          channel.channelId,
+          payload.videos || [],
+          payload.channel?.medianViews || updatedCh?.medianViews || 0,
+          updatedCh?.formatProfile || channel.formatProfile
+        );
+        return {
+          ...payload,
+          channel: {
+            ...payload.channel,
+            formatProfile: updatedCh?.formatProfile || channel.formatProfile,
+            nicheContext: updatedCh?.nicheContext || channel.nicheContext
+          },
+          velocityCard
+        };
+      },
+      {
+        channel: null,
+        latestVideo: null,
+        velocityCard: null,
+        videos: [],
+        kpis: []
+      }
     );
   }
 
@@ -1182,102 +2343,256 @@ Return ONLY the reply text.`;
   if (req.method === 'GET' && url.pathname === '/api/youtube/analytics') {
     const rawRange = String(url.searchParams.get('range') || '28d').toLowerCase();
     const range = ['7d', '28d', '90d', '365d'].includes(rawRange) ? rawRange : '28d';
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       `yt:analytics:${range}`,
       'youtubeAnalytics.channel',
-      () => buildChannelAnalyticsPayload(range, false),
-      (token) => fetchLiveAnalyticsPayload(token, range, recordQuota, buildChannelAnalyticsPayload)
+      (token, _ch, recorder) => fetchLiveAnalyticsPayload(token, range, recorder),
+      {
+        range,
+        channel: {},
+        summary: {},
+        daily: [],
+        videos: [],
+        trafficSources: [],
+        geographies: [],
+        devices: []
+      }
     );
   }
 
-  // 6c. Comments Inbox & Demo Reply endpoints (Read-Only Live Mode never posts live comments)
+  // 10. ANALYTICS DEPTH — Per-video Inspect (retention curve + per-video traffic sources)
+  if (req.method === 'GET' && url.pathname === '/api/youtube/video-inspect') {
+    const videoId = String(url.searchParams.get('videoId') || '').trim();
+    if (!videoId) {
+      return sendJson(res, 400, { ok: false, error: 'Missing videoId.' });
+    }
+    return handleLiveYouTubeRoute(
+      `yt:inspect:${videoId}`,
+      'youtubeAnalytics.videoInspect',
+      (token, _ch, recorder) => fetchLiveVideoInspectPayload(token, videoId, recorder),
+      {
+        videoId,
+        impressionsCtr: 'Not available via API',
+        retentionCurve: [],
+        trafficSources: []
+      }
+    );
+  }
+
+  // 11. COMMENTS (Keeps 403 message; sentiment badge per video; LLM question mining; draft replies only)
   if (req.method === 'GET' && url.pathname === '/api/youtube/comments') {
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       'yt:comments:v1',
       'youtube.commentThreads.list',
-      () => buildCommentsInboxPayload(false, demoPostedReplies),
-      (token) => fetchLiveCommentsPayload(token, recordQuota)
+      async (token, channel, recorder) => {
+        let videoCommentCounts = [];
+        let totalComments = 0;
+        try {
+          const cachedVids = getChannelCache(channel.channelId, 'yt:videos:v1');
+          const vPayload = cachedVids || (await fetchLiveVideosPayload(token, recorder));
+          if (!cachedVids) setChannelCache(channel.channelId, 'yt:videos:v1', vPayload);
+          const vids = Array.isArray(vPayload?.videos) ? vPayload.videos : [];
+          videoCommentCounts = vids.map((v) => ({
+            id: v.id,
+            title: v.title,
+            duration: v.duration,
+            thumbnailUrl: v.thumbnailUrl,
+            commentCount: Number(v.commentCount ?? v.commentsNum ?? 0),
+            sentimentStatus: 'info',
+            sentimentLabel: Number(v.commentCount ?? v.commentsNum ?? 0) > 0 ? 'Pending Scope' : 'No Comments'
+          }));
+          totalComments = videoCommentCounts.reduce((sum, v) => sum + v.commentCount, 0);
+        } catch {
+          // Keep 0 if videos lookup fails
+        }
+
+        try {
+          const liveComments = await fetchLiveCommentsPayload(token, recorder);
+          const comments = Array.isArray(liveComments.comments) ? liveComments.comments : [];
+          saveChannelComments(channel.channelId, comments);
+          const draftsMap = getCommentDraftsMap(channel.channelId);
+
+          // Compute sentiment badge per video from real loaded comments
+          const byVidSentiment = new Map();
+          for (const c of comments) {
+            if (!c.videoId) continue;
+            const cur = byVidSentiment.get(c.videoId) || { pos: 0, crit: 0, total: 0 };
+            cur.total += 1;
+            if (c.sentiment === 'positive') cur.pos += 1;
+            if (c.sentiment === 'critical') cur.crit += 1;
+            byVidSentiment.set(c.videoId, cur);
+          }
+
+          videoCommentCounts = videoCommentCounts.map((v) => {
+            const agg = byVidSentiment.get(v.id);
+            if (!agg || agg.total === 0) {
+              return {
+                ...v,
+                sentimentStatus: v.commentCount > 0 ? 'fix' : 'info',
+                sentimentLabel: v.commentCount > 0 ? 'Neutral' : 'No Comments'
+              };
+            }
+            if (agg.crit > agg.pos) {
+              return { ...v, sentimentStatus: 'problem', sentimentLabel: 'Critical' };
+            }
+            if (agg.pos > 0) {
+              return { ...v, sentimentStatus: 'good', sentimentLabel: 'Positive' };
+            }
+            return { ...v, sentimentStatus: 'fix', sentimentLabel: 'Neutral' };
+          });
+
+          const mined = getMinedQuestions(channel.channelId);
+          return {
+            ...liveComments,
+            comments: comments.map((c) => ({
+              ...c,
+              draftReply: draftsMap[c.id] || c.defaultDrafts?.direct || ''
+            })),
+            totalComments,
+            videoCommentCounts,
+            minedQuestions: mined.questions
+          };
+        } catch (err) {
+          const status = Number(err?.status || 403);
+          const reason = String(err?.reason || 'insufficientPermissions');
+          const detailReason = String(err?.detailReason || '');
+          const message = String(err?.googleMessage || err?.message || 'YouTube API request failed.');
+          const missingScope = Boolean(
+            err?.missingScope ||
+              status === 403 ||
+              reason === 'insufficientPermissions' ||
+              detailReason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT'
+          );
+          return {
+            comments: [],
+            videos: videoCommentCounts,
+            totalComments,
+            videoCommentCounts,
+            minedQuestions: [],
+            error: {
+              status,
+              endpoint: err?.endpoint || 'youtube.commentThreads.list',
+              reason,
+              detailReason,
+              message,
+              missingScope
+            }
+          };
+        }
+      },
+      {
+        comments: [],
+        videos: [],
+        totalComments: 0,
+        videoCommentCounts: [],
+        minedQuestions: []
+      }
     );
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/youtube/comments/reply') {
+  // 11a. LLM Question Mining on Loaded Viewer Comments
+  if (req.method === 'POST' && url.pathname === '/api/youtube/comments/questions') {
+    const { channelId } = await resolveActiveChannelContext(url);
+    if (!channelId) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a channel first.' });
+    }
     const body = await readJsonBody(req).catch(() => ({}));
-    const commentId = String(body.commentId || '').trim();
-    const replyText = String(body.replyText || '').trim().slice(0, 500);
-    if (!commentId || !replyText) {
-      return sendJson(res, 400, { ok: false, error: 'Missing commentId or replyText.' });
+    const comments = Array.isArray(body.comments) ? body.comments.slice(0, 25) : [];
+    if (comments.length === 0) {
+      return sendJson(res, 400, { ok: false, error: 'No loaded viewer comments to mine.' });
     }
 
-    const reply = { author: '@creatorlab', text: replyText, postedAt: 'Just now' };
-    demoPostedReplies.set(commentId, reply);
-    responseCache.delete('yt:comments:v1:demo');
-    responseCache.delete('yt:comments:v1:live');
-    recordQuota('youtube.comments.reply (demo)', 0, false);
-    return sendJson(res, 200, {
-      ok: true,
-      mode: 'Demo',
-      readOnlyLiveMode: true,
-      commentId,
-      reply,
-      message: 'Reply saved in Demo Mode (Live Mode is read-only).'
-    });
+    const commentLines = comments
+      .map((c, idx) => `${idx + 1}. [${c.videoTitle || 'Video'}] ${String(c.text || '').slice(0, 180)}`)
+      .join('\n');
+
+    const userPrompt = `Viewer comments on this channel:
+${commentLines}
+
+Task: Extract the top 3 questions viewers asked. Max 12 words per question.
+Return ONLY a JSON array of 3 strings: ["Question 1?", "Question 2?", "Question 3?"].`;
+
+    try {
+      const llmRes = await callLlmProvider({ userPrompt, disableReasoning: true });
+      let questions = [];
+      try {
+        const match = llmRes.content.match(/\[[\s\S]*\]/);
+        if (match) {
+          const arr = JSON.parse(match[0]);
+          if (Array.isArray(arr)) {
+            questions = arr.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 5);
+          }
+        }
+      } catch {
+        // Fallback
+      }
+      if (questions.length === 0) {
+        questions = comments
+          .filter((c) => c.isQuestion)
+          .map((c) => String(c.text || '').trim().slice(0, 90))
+          .slice(0, 3);
+      }
+      saveMinedQuestions(channelId, questions, []);
+      // Clear cached comments payload so next read includes minedQuestions
+      setChannelCache(channelId, 'yt:comments:v1', null, 0);
+      return sendJson(res, 200, { ok: true, questions });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 502), {
+        ok: false,
+        error: String(err?.message || 'Question mining failed.')
+      });
+    }
   }
 
-  // 6d. Channel Videos (for Video SEO)
+  // 11b. Save Comment Reply Draft Locally (Never sent to YouTube)
+  if (req.method === 'POST' && url.pathname === '/api/youtube/comments/draft') {
+    const { channelId } = await resolveActiveChannelContext(url);
+    const body = await readJsonBody(req).catch(() => ({}));
+    const commentId = String(body.commentId || '').trim();
+    const draftText = String(body.draftText || '').trim();
+    if (channelId && commentId) {
+      saveCommentDraft(channelId, commentId, draftText);
+    }
+    return sendJson(res, 200, { ok: true, commentId, draftText, draftOnly: true });
+  }
+
+  // 6d. Channel Videos (for Video SEO, Thumbnails, Studio)
   if (req.method === 'GET' && url.pathname === '/api/youtube/videos') {
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       'yt:videos:v1',
       'youtube.videos.list',
-      () => ({ mode: 'Demo', videos: null }),
-      (token) => fetchLiveVideosPayload(token, recordQuota)
+      (token, _ch, recorder) => fetchLiveVideosPayload(token, recorder),
+      { videos: [] }
     );
   }
 
   // 6e. Live Chapters from Video Descriptions
   if (req.method === 'GET' && url.pathname === '/api/youtube/chapters') {
     const videoId = String(url.searchParams.get('videoId') || '').trim();
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       `yt:chapters:${videoId || 'default'}`,
       'youtube.videos.chapters',
-      () => ({ mode: 'Demo', videos: null, byVideo: null }),
-      (token) => fetchLiveChaptersPayload(token, videoId, recordQuota)
+      (token, _ch, recorder) => fetchLiveChaptersPayload(token, videoId, recorder),
+      { videos: [], byVideo: {} }
     );
   }
 
   // 6f. Live Captions / Transcripts (Read-Only)
   if (req.method === 'GET' && url.pathname === '/api/youtube/transcripts') {
     const videoId = String(url.searchParams.get('videoId') || '').trim();
-    return handleReadOnlyYouTubeRoute(
+    return handleLiveYouTubeRoute(
       `yt:transcripts:${videoId || 'default'}`,
       'youtube.captions.list',
-      () => ({ mode: 'Demo', videos: null, byVideo: null }),
-      (token) => fetchLiveTranscriptsPayload(token, videoId, recordQuota)
+      (token, _ch, recorder) => fetchLiveTranscriptsPayload(token, videoId, recorder),
+      { videos: [], byVideo: {} }
     );
   }
 
   // 7. Cache clear endpoint for Settings
   if (req.method === 'POST' && url.pathname === '/api/cache/clear') {
-    responseCache.clear();
-    return sendJson(res, 200, { cleared: true, entriesCached: 0 });
-  }
-
-  // 8. Video SEO Draft Save (Demo-only; Live Mode is read-only)
-  if (req.method === 'POST' && url.pathname === '/api/youtube/video/update') {
     const body = await readJsonBody(req).catch(() => ({}));
-    const videoId = String(body.videoId || '').trim();
-    if (!videoId) {
-      return sendJson(res, 400, { ok: false, error: 'Missing videoId.' });
-    }
-
-    recordQuota('youtube.videos.update (demo)', 0, false);
-    return sendJson(res, 200, {
-      ok: true,
-      mode: 'Demo',
-      readOnlyLiveMode: true,
-      videoId,
-      updatedAt: new Date().toISOString(),
-      message: 'Draft saved in Demo Mode (Live Mode is read-only).'
-    });
+    clearChannelCache(body.channelId || null);
+    return sendJson(res, 200, { cleared: true, entriesCached: countCachedEntries() });
   }
 
   if (
@@ -1293,1443 +2608,7 @@ Return ONLY the reply text.`;
   return sendJson(res, 404, { error: 'Not found' });
 });
 
-function buildDemoLlmReply(task, prompt, mode, context = {}) {
-  const q = String(prompt || '').toLowerCase();
-  const handle = context.handle || '@creatorlab';
-  const score = context.score ?? 86;
-  const views7d = context.views7d || '174.2K';
-  const subsDelta = context.subsDelta7d || '+1,140';
-  const ctr = context.ctr || '6.4%';
-  const avd = context.avd || '07:42';
-  const vph = context.vph ?? 418;
-  const isDeep = mode === 'deep';
-
-  if (task === 'daily-ideas') {
-    const headline = `Generated 3 fresh ${handle} ideas around ${vph} VPH momentum`;
-    const bullets = [
-      'Double down on local AI agent benchmarks (218K proven format).',
-      'Repackage MCP setup into a focused 10-minute build guide.',
-      'Publish one 55s Shorts benchmark clip before Thursday 2 PM.'
-    ];
-    return { headline, bullets, nextRoute: 'ideas', nextLabel: 'View Daily Ideas →', text: bullets.join(' ') };
-  }
-
-  if (task === 'titles') {
-    return buildDemoTitles(prompt, context);
-  }
-
-  if (task === 'comment_reply') {
-    return buildDemoCommentReply(prompt, context);
-  }
-
-  if (/audit|health|overview/.test(q)) {
-    const headline = `${handle} Channel Audit · Score ${score}/100 (${views7d} views/7d)`;
-    const fastBullets = [
-      `Velocity is strong at ${vph} VPH (+38%), driven by Local AI Agents.`,
-      `Fix "MCP Server Guide" title and thumbnail to lift 3.4% CTR.`,
-      `Ship "Claude Code Workflow Rules" draft to hit 3/3 weekly uploads.`
-    ];
-    const deepBullets = [
-      ...fastBullets,
-      `Average CTR (${ctr}) beats 5.2% niche benchmark; Browse leads Suggested.`,
-      `Hold 04:15 retention by previewing benchmark proof in first 15s.`,
-      `Add end-screen links to convert ${subsDelta} weekly subs faster.`
-    ];
-    const bullets = isDeep ? deepBullets : fastBullets;
-    return { headline, bullets, nextRoute: 'video-seo', nextLabel: 'Fix MCP Guide in SEO →', text: bullets.join(' ') };
-  }
-
-  if (/flop|drop|ctr|mcp/.test(q)) {
-    const headline = `Flop Diagnosis · "MCP Server Guide" (18.4K views · 3.4% CTR)`;
-    const fastBullets = [
-      'Title "MCP Server Guide" is too broad and lacks concrete payoff.',
-      'Missing end screen and pinned comment cut session watch time.',
-      'Re-title to "Build an MCP Server in 10 Minutes (Zero Boilerplate)".'
-    ];
-    const deepBullets = [
-      ...fastBullets,
-      'Compare vs "Local AI Coding Agents" (218K views, 7.2% CTR).',
-      'Front-load exact keyword "mcp server tutorial" within first 40 characters.',
-      'Swap thumbnail hook text to 3 high-contrast words: "MCP IN 10M".'
-    ];
-    const bullets = isDeep ? deepBullets : fastBullets;
-    return { headline, bullets, nextRoute: 'video-seo', nextLabel: 'Open Video SEO Fix →', text: bullets.join(' ') };
-  }
-
-  if (/4-week|plan|roadmap|schedule/.test(q)) {
-    const headline = `4-Week Growth Plan · Target 50K Subs (${subsDelta}/wk pace)`;
-    const fastBullets = [
-      'Week 1–2: Ship Claude Code Rules + MCP Server 10-Min rebuild.',
-      'Week 3–4: Launch Ollama vs Qwen local coding agent benchmark.',
-      'Post Long-form Tue/Thu 2 PM EST plus 1 Shorts clip weekly.'
-    ];
-    const deepBullets = [
-      'Week 1: Publish "Claude Code Workflow Rules" + fix MCP Server Guide.',
-      'Week 2: Ship "Build an MCP Server in 10 Minutes" with starter repo.',
-      'Week 3: Benchmark "Local AI Coding Agents" on M4 Max hardware.',
-      'Week 4: Release "Zero-Cost Autonomous Coding Agent" + 2 Shorts teasers.',
-      `Target ${ctr} -> 7.0% CTR and lift AVD from ${avd} to 08:30.`
-    ];
-    const bullets = isDeep ? deepBullets : fastBullets;
-    return { headline, bullets, nextRoute: 'ideas', nextLabel: 'Explore Daily Ideas →', text: bullets.join(' ') };
-  }
-
-  if (/competitor|rival|similar/.test(q)) {
-    const headline = `Competitor Gap · Beat @devstackdaily & @buildwithsam`;
-    const fastBullets = [
-      'Top rivals average 1.1K VPH with 10-minute hands-on builds.',
-      'Pair zero-cost local tooling claims with live terminal proof.',
-      'Post Tue/Thu 2 PM EST to catch US developer browse peaks.'
-    ];
-    const deepBullets = [
-      ...fastBullets,
-      'Your "Local AI Coding Agents" (218K) already matches top rival multipliers.',
-      'Target low-competition keywords like "mcp server python tutorial" (92 score).'
-    ];
-    const bullets = isDeep ? deepBullets : fastBullets;
-    return { headline, bullets, nextRoute: 'competitors', nextLabel: 'Open Competitors →', text: bullets.join(' ') };
-  }
-
-  const topic = String(prompt || '').trim().slice(0, 48) || 'your next upload';
-  const headline = `${isDeep ? 'Deep' : 'Fast'} Strategy · "${topic}"`;
-  const fastBullets = [
-    `Ground "${topic}" in your ${vph} VPH local-AI proof format.`,
-    `Front-load the search keyword and promise a measurable 10-minute win.`,
-    `Show the finished benchmark in the first 12 seconds to hold ${avd} AVD.`
-  ];
-  const deepBullets = [
-    ...fastBullets,
-    `Benchmark title clarity against your 7.2% CTR winner before publishing.`,
-    `Attach custom thumbnail, 00:00 chapters, and pinned repo link at launch.`
-  ];
-  const bullets = isDeep ? deepBullets : fastBullets;
-  return { headline, bullets, nextRoute: 'keywords', nextLabel: 'Check in Keywords →', text: bullets.join(' ') };
-}
-
-const SERVER_TITLE_CASE_MAP = {
-  mcp: 'MCP',
-  ai: 'AI',
-  llm: 'LLM',
-  llms: 'LLMs',
-  api: 'API',
-  apis: 'APIs',
-  m4: 'M4',
-  m3: 'M3',
-  m2: 'M2',
-  m1: 'M1',
-  ctr: 'CTR',
-  seo: 'SEO',
-  vph: 'VPH',
-  pr: 'PR',
-  prs: 'PRs',
-  cli: 'CLI',
-  ide: 'IDE',
-  rag: 'RAG',
-  sql: 'SQL',
-  db: 'DB',
-  ui: 'UI',
-  ux: 'UX',
-  json: 'JSON',
-  sdk: 'SDK',
-  gpu: 'GPU',
-  gpus: 'GPUs',
-  vram: 'VRAM',
-  ram: 'RAM',
-  cpu: 'CPU',
-  rest: 'REST',
-  http: 'HTTP',
-  https: 'HTTPS',
-  claude: 'Claude',
-  'claude.md': 'CLAUDE.md',
-  cursor: 'Cursor',
-  ollama: 'Ollama',
-  qwen: 'Qwen',
-  gemini: 'Gemini',
-  openai: 'OpenAI',
-  github: 'GitHub',
-  postgres: 'Postgres',
-  python: 'Python',
-  typescript: 'TypeScript',
-  javascript: 'JavaScript',
-  mac: 'Mac',
-  youtube: 'YouTube'
-};
-
-const SERVER_TITLE_MINOR_WORDS = new Set(['in', 'to', 'for', 'of', 'on', 'a', 'an', 'the', 'with', 'vs', 'and', 'or', 'at', 'by']);
-
-function formatTitleTermServer(raw = '') {
-  const words = String(raw || '').trim().split(/\s+/).filter(Boolean);
-  return words
-    .map((word, idx) => {
-      const m = word.match(/^([^a-zA-Z0-9.]*)([a-zA-Z0-9.]+)([^a-zA-Z0-9.]*)$/);
-      if (!m) return word;
-      const [, pre, core, post] = m;
-      const low = core.toLowerCase();
-      if (SERVER_TITLE_CASE_MAP[low]) {
-        return `${pre}${SERVER_TITLE_CASE_MAP[low]}${post}`;
-      }
-      if (idx > 0 && SERVER_TITLE_MINOR_WORDS.has(low)) {
-        return `${pre}${low}${post}`;
-      }
-      return `${pre}${low.charAt(0).toUpperCase()}${low.slice(1)}${post}`;
-    })
-    .join(' ');
-}
-
-function extractNaturalSubjectServer(topic = '', keyword = '') {
-  const source = String(keyword || topic || 'MCP Server').trim();
-  const stripped = source
-    .replace(/^(how to|guide to)\s+/i, '')
-    .replace(/\b(tutorial|guide|explained|course|setup guide|walkthrough)\b/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return formatTitleTermServer(stripped || source);
-}
-
-function buildDemoTitles(prompt, context = {}) {
-  const rawTopic = String(prompt || 'MCP Server Tutorial').trim();
-  const topic = formatTitleTermServer(rawTopic.replace(/\s+/g, ' ').slice(0, 48) || 'MCP Server');
-  const kw = String(context.keyword || '').trim().replace(/\s+/g, ' ');
-  const seed = Math.max(0, Number(context.seed || 0));
-  const norm = `${topic} ${kw}`.toLowerCase();
-
-  const presets = {
-    'mcp server tutorial': [
-      { title: 'Build an MCP Server in 10 Minutes (Zero Boilerplate)', angle: 'How-To' },
-      { title: 'Connect AI Agents to Any Tool With One MCP Server', angle: 'How-To' },
-      { title: 'Stop Hardcoding Tools — Build This MCP Server Instead', angle: 'Contrarian' },
-      { title: 'Why Every AI Engineer Is Switching to MCP Servers', angle: 'Curiosity' },
-      { title: 'I Tested 5 MCP Server Frameworks — Only 1 Was Fast', angle: 'Benchmark' },
-      { title: 'Run a Local MCP Server for Postgres & Git in 8 Min', angle: 'How-To' },
-      { title: 'Most MCP Server Builds Miss This Security Flaw', angle: 'Curiosity' },
-      { title: 'REST APIs vs MCP Servers: Real Agent Latency Test', angle: 'Benchmark' },
-      { title: 'One MCP Server Replaced 14 Fragile Glue Scripts', angle: 'Curiosity' },
-      { title: "Don't Build Another AI Tool Until You See MCP", angle: 'Contrarian' }
-    ],
-    'local ai coding agents': [
-      { title: 'I Replaced Cloud Copilots With Local AI Coding Agents', angle: 'Curiosity' },
-      { title: 'Run Local AI Coding Agents Free in 10 Minutes', angle: 'How-To' },
-      { title: 'I Tested 7 Local AI Coding Agents on Real Bug Fixes', angle: 'Benchmark' },
-      { title: 'Stop Paying for Coding Tokens — Run Local AI Agents', angle: 'Contrarian' },
-      { title: 'Why Local AI Coding Agents Finally Beat Cloud APIs', angle: 'Curiosity' },
-      { title: 'Build an Offline AI Coding Agent on Your Laptop', angle: 'How-To' },
-      { title: 'Local AI Agents vs Cursor: 24-Hour Repo Test', angle: 'Benchmark' },
-      { title: 'The Exact Local AI Coding Stack I Use Every Day', angle: 'How-To' },
-      { title: 'Cloud Coding Agents Are Overkill for 80% of Repos', angle: 'Contrarian' },
-      { title: 'My $0 Local AI Agent Shipped 4 PRs Overnight', angle: 'Curiosity' }
-    ],
-    'claude code workflow': [
-      { title: '5 Claude Code Rules That Cut My Bugs by 60%', angle: 'Benchmark' },
-      { title: 'My Production Claude Code Workflow (Subagents + Tests)', angle: 'How-To' },
-      { title: 'Stop Prompting Blindly — Fix Your Claude Code Flow', angle: 'Contrarian' },
-      { title: 'How This Claude Code Setup Saves 4 Hours Per Sprint', angle: 'Curiosity' },
-      { title: 'Claude Code vs Cursor: Real Repo Refactor Test', angle: 'Benchmark' },
-      { title: 'The 12-Line CLAUDE.md That Fixed My AI Workflow', angle: 'How-To' },
-      { title: 'Why Most Claude Code Setups Waste 50% of Context', angle: 'Curiosity' },
-      { title: 'Ship Parallel Subagents With Claude Code in 8 Min', angle: 'How-To' },
-      { title: 'I Replaced Manual Code Reviews With Claude Rules', angle: 'Curiosity' },
-      { title: 'You Are Using Claude Code Wrong (Fix in 5 Minutes)', angle: 'Contrarian' }
-    ],
-    'm4 mac': [
-      { title: 'M4 Mac Local LLM Benchmark: 7 Models Tested', angle: 'Benchmark' },
-      { title: 'Run Fast Local AI on an M4 Mac ($0 API Bill)', angle: 'How-To' },
-      { title: 'Why M4 Unified Memory Crushes Cloud Agent Latency', angle: 'Curiosity' },
-      { title: 'Stop Renting GPUs — My M4 Mac Local LLM Setup', angle: 'Contrarian' },
-      { title: '16GB vs 64GB M4 Mac: Real Local LLM Speed Test', angle: 'Benchmark' },
-      { title: 'Best Local Coding Models for M4 Mac (2026 Tested)', angle: 'Benchmark' },
-      { title: 'How I Cut My AI Bill to $0 Using an M4 Mac', angle: 'Curiosity' },
-      { title: 'M4 Mac LLM Setup: Quantization & Context Guide', angle: 'How-To' },
-      { title: 'Most M4 Mac AI Benchmarks Test the Wrong Metric', angle: 'Contrarian' },
-      { title: 'Can an M4 Mac Replace Cloud Models for Daily Code?', angle: 'Curiosity' }
-    ]
-  };
-
-  let matched = null;
-  if (seed === 0) {
-    if (norm.includes('mcp')) matched = presets['mcp server tutorial'];
-    else if (norm.includes('local') && norm.includes('agent')) matched = presets['local ai coding agents'];
-    else if (norm.includes('claude code')) matched = presets['claude code workflow'];
-    else if (norm.includes('m4 mac')) matched = presets['m4 mac'];
-  }
-
-  let titles;
-  if (matched) {
-    titles = matched;
-  } else {
-    const focus = extractNaturalSubjectServer(topic, kw).slice(0, 28);
-    const pool = [
-      { title: `Build a Clean ${focus} in 10 Minutes (Zero Fluff)`, angle: 'How-To' },
-      { title: `I Tested 5 ${focus} Setups — Only 1 Held Up`, angle: 'Benchmark' },
-      { title: `Stop Overcomplicating ${focus} — Use This Stack`, angle: 'Contrarian' },
-      { title: `Why Top Engineers Are Switching to ${focus}`, angle: 'Curiosity' },
-      { title: `${focus} vs Old Workflows: 24-Hour Speed Test`, angle: 'Benchmark' },
-      { title: `How I Cut Latency 60% With ${focus}`, angle: 'How-To' },
-      { title: `7 Hidden ${focus} Mistakes Costing You Hours`, angle: 'Curiosity' },
-      { title: `You Don't Need Paid APIs for ${focus} Anymore`, angle: 'Contrarian' },
-      { title: `The Exact ${focus} Stack I Run in Production`, angle: 'How-To' },
-      { title: `I Replaced My Old Stack With ${focus} (Results)`, angle: 'Curiosity' },
-      { title: `${focus} Benchmark: 100 Real Tasks Compared`, angle: 'Benchmark' },
-      { title: `Most ${focus} Builds Skip This Critical Step`, angle: 'Contrarian' },
-      { title: `Zero-Boilerplate ${focus} Setup for Solo Builders`, angle: 'How-To' },
-      { title: `Can ${focus} Replace Cloud Tools? Tested`, angle: 'Curiosity' }
-    ];
-    const offset = (seed * 3) % pool.length;
-    titles = Array.from({ length: 10 }, (_, idx) => {
-      const item = pool[(idx + offset) % pool.length];
-      return { title: item.title.slice(0, 64), angle: item.angle };
-    });
-  }
-
-  return {
-    headline: `10 AI titles for "${topic}"`,
-    titles,
-    bullets: titles.slice(0, 3).map((t) => t.title),
-    nextRoute: 'video-seo',
-    nextLabel: 'Use in Video SEO →',
-    text: titles.map((t) => t.title).join(' | ')
-  };
-}
-
-function escapeXml(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
-}
-
-function deriveServerHookText(prompt, hookText) {
-  const custom = String(hookText || '').trim();
-  if (custom) return custom.slice(0, 22).toUpperCase();
-  const stop = new Set(['how', 'to', 'the', 'a', 'an', 'in', 'with', 'for', 'my', 'your', 'and', 'of', 'on', 'build', 'using']);
-  const words = String(prompt || 'LOCAL AI AGENT')
-    .replace(/[^a-zA-Z0-9+$×\-\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w && !stop.has(w.toLowerCase()));
-  const picked = (words.length ? words : ['LOCAL', 'AI', 'AGENT']).slice(0, 3);
-  return picked.join(' ').toUpperCase();
-}
-
-function buildDemoThumbnailPayload({
-  prompt,
-  title,
-  hookText,
-  styleId = 'tech-contrast',
-  mode = 'generate',
-  instruction = '',
-  iteration = 1,
-  adjustments = {}
-}) {
-  const hook = deriveServerHookText(title || prompt, hookText);
-  const inst = String(instruction || '').toLowerCase();
-  const adj = {
-    contrastBoost: Number(adjustments.contrastBoost || 0) + (/contrast|pop|bright|glow/.test(inst) ? 1 : 0),
-    faceZoom: Number(adjustments.faceZoom || 0) + (/face|zoom|closer|crop/.test(inst) ? 1 : 0),
-    textScale: Number(adjustments.textScale || 0) + (/text|bigger|font|title/.test(inst) ? 1 : 0),
-    declutter: Number(adjustments.declutter || 0) + (/clean|declutter|simple|minimal/.test(inst) ? 1 : 0)
-  };
-
-  const presets = {
-    'tech-contrast': { bg1: '#0b1020', bg2: '#1e1b4b', accent: '#34d399', sub: '#a5b4fc', badge: 'ZERO COST' },
-    'split-proof': { bg1: '#0f172a', bg2: '#1e3a8a', accent: '#fbbf24', sub: '#38bdf8', badge: '10X FASTER' },
-    'face-metric': { bg1: '#18181b', bg2: '#312e81', accent: '#fb7185', sub: '#a5b4fc', badge: '+38% VPH' },
-    'minimal-bold': { bg1: '#111827', bg2: '#1f2937', accent: '#a5b4fc', sub: '#34d399', badge: 'IN 10 MIN' }
-  };
-  const pal = presets[styleId] || presets['tech-contrast'];
-
-  const baseScores = {
-    'tech-contrast': { contrast: 84, face: 74, textSize: 82, clutter: 79 },
-    'split-proof': { contrast: 82, face: 69, textSize: 78, clutter: 72 },
-    'face-metric': { contrast: 79, face: 86, textSize: 76, clutter: 77 },
-    'minimal-bold': { contrast: 88, face: 66, textSize: 87, clutter: 90 }
-  }[styleId] || { contrast: 82, face: 74, textSize: 80, clutter: 78 };
-
-  const clampScore = (n) => Math.max(40, Math.min(99, Math.round(n)));
-  const contrast = clampScore(baseScores.contrast + adj.contrastBoost * 7 + (mode === 'refine' ? 2 : 0));
-  const face = clampScore(baseScores.face + adj.faceZoom * 9);
-  const textSize = clampScore(baseScores.textSize + adj.textScale * 8);
-  const clutter = clampScore(baseScores.clutter + adj.declutter * 9);
-  const overall = clampScore(contrast * 0.3 + face * 0.25 + textSize * 0.25 + clutter * 0.2);
-  const estCtr = Number((4.4 + (overall - 60) * 0.08).toFixed(1));
-
-  const fixBank = [
-    { key: 'contrast', metric: 'Contrast', threshold: 88, fixText: 'Boost edge rim light so hook text pops on mobile.', refineKey: 'contrastBoost' },
-    { key: 'face', metric: 'Face / Focus', threshold: 86, fixText: 'Zoom subject focal point 20% closer on right third.', refineKey: 'faceZoom' },
-    { key: 'textSize', metric: 'Text Size', threshold: 88, fixText: 'Enlarge hook words to 18% frame height for sidebar clarity.', refineKey: 'textScale' },
-    { key: 'clutter', metric: 'Clutter', threshold: 88, fixText: 'Remove secondary badges behind main terminal visual.', refineKey: 'declutter' }
-  ];
-  const scoreMap = { contrast, face, textSize, clutter };
-  const fixes = [...fixBank]
-    .sort((a, b) => scoreMap[a.key] - scoreMap[b.key])
-    .slice(0, 3)
-    .map((item, idx) => ({
-      id: `fix-${idx + 1}`,
-      metric: item.metric,
-      score: scoreMap[item.key],
-      fixText: item.fixText,
-      refineKey: item.refineKey
-    }));
-
-  const faceScale = (1 + Math.min(adj.faceZoom, 3) * 0.08).toFixed(2);
-  const fontSize = Math.min(138, 108 + adj.textScale * 10);
-  const bgOpacity = Math.max(0.08, 0.32 - adj.declutter * 0.08).toFixed(2);
-  const glowOpacity = Math.min(0.95, 0.45 + adj.contrastBoost * 0.16).toFixed(2);
-  const lines = hook.split(' ');
-  const line1 = lines.slice(0, Math.ceil(lines.length / 2)).join(' ');
-  const line2 = lines.slice(Math.ceil(lines.length / 2)).join(' ');
-  const showChips = adj.declutter < 2;
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-    <defs>
-      <linearGradient id="gBg" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="${pal.bg1}" />
-        <stop offset="100%" stop-color="${pal.bg2}" />
-      </linearGradient>
-      <radialGradient id="gGlow" cx="0.78" cy="0.46" r="0.46">
-        <stop offset="0%" stop-color="${pal.accent}" stop-opacity="${glowOpacity}" />
-        <stop offset="100%" stop-color="${pal.bg1}" stop-opacity="0" />
-      </radialGradient>
-    </defs>
-    <rect width="1280" height="720" fill="url(#gBg)" />
-    <rect width="1280" height="720" fill="url(#gGlow)" />
-    ${styleId === 'split-proof' ? `<rect x="640" y="0" width="640" height="720" fill="#090d16" fill-opacity="0.55" /><line x1="640" y1="36" x2="640" y2="684" stroke="${pal.accent}" stroke-width="4" stroke-dasharray="12 10" />` : ''}
-    ${showChips ? `<g opacity="${bgOpacity}" stroke="${pal.sub}" stroke-width="2"><rect x="760" y="88" width="440" height="540" rx="24" fill="#0f172a" fill-opacity="0.7" /><line x1="796" y1="154" x2="1140" y2="154" /><line x1="796" y1="214" x2="1080" y2="214" /></g>` : ''}
-    <g transform="translate(960 390) scale(${faceScale}) translate(-960 -390)">
-      <circle cx="960" cy="295" r="108" fill="#1f2937" stroke="${pal.accent}" stroke-width="6" />
-      <path d="M790 615 C790 485 1130 485 1130 615 Z" fill="#1e293b" stroke="${pal.sub}" stroke-width="5" />
-      <circle cx="924" cy="285" r="11" fill="#f3f4f6" />
-      <circle cx="996" cy="285" r="11" fill="#f3f4f6" />
-      <path d="M926 334 Q960 364 994 334" fill="none" stroke="${pal.accent}" stroke-width="7" stroke-linecap="round" />
-    </g>
-    <rect x="68" y="68" width="218" height="52" rx="26" fill="${pal.accent}" />
-    <text x="177" y="103" text-anchor="middle" font-family="Plus Jakarta Sans, system-ui, sans-serif" font-weight="800" font-size="24" fill="#0f172a">${escapeXml(pal.badge)}</text>
-    <text x="68" y="328" font-family="Plus Jakarta Sans, system-ui, sans-serif" font-weight="800" font-size="${fontSize}" letter-spacing="-2" fill="#ffffff">${escapeXml(line1)}</text>
-    ${line2 ? `<text x="68" y="${328 + Math.round(fontSize * 1.05)}" font-family="Plus Jakarta Sans, system-ui, sans-serif" font-weight="800" font-size="${fontSize}" letter-spacing="-2" fill="${pal.accent}">${escapeXml(line2)}</text>` : ''}
-    <text x="68" y="646" font-family="Plus Jakarta Sans, system-ui, sans-serif" font-weight="600" font-size="26" fill="${pal.sub}">YOULYX STUDIO · V${iteration}</text>
-  </svg>`;
-
-  return {
-    prompt,
-    hookText: hook,
-    styleId,
-    adjustments: adj,
-    imageUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
-    scores: { overall, contrast, face, textSize, clutter },
-    estCtr,
-    fixes
-  };
-}
-
-function buildChannelAnalyticsPayload(range = '28d', isLive = false) {
-  const presets = {
-    '7d': {
-      label: 'Last 7 days',
-      views: 174200,
-      viewsDelta: '+24.8% vs 7d',
-      watchTimeHours: 20120,
-      watchDelta: '+21.4% vs 7d',
-      subscribersNet: 1140,
-      subscribersGained: 1290,
-      subscribersLost: 150,
-      subsDelta: '+18.2% vs 7d',
-      ctr: 6.4,
-      ctrDelta: '+0.9% vs 7d',
-      avgViewDurationLabel: '07:42',
-      avdDelta: '-14s vs 7d',
-      retentionPct: 54.8,
-      retentionDelta: '-1.2% vs 7d',
-      estimatedRevenue: 1385,
-      revenueDelta: '+22.4% vs 7d',
-      blendedRpm: 7.95,
-      scale: 0.27,
-      labels: ['Day 1', 'Day 2', 'Day 3', 'Day 4', 'Day 5', 'Day 6', 'Day 7', 'Today'],
-      viewsSeries: [16200, 19400, 18100, 21900, 23400, 22800, 25100, 27300],
-      watchSeries: [1890, 2240, 2090, 2520, 2690, 2630, 2890, 3170],
-      subsSeries: [98, 124, 118, 146, 159, 152, 168, 175],
-      ctrSeries: [5.4, 5.7, 5.6, 6.0, 6.1, 6.2, 6.3, 6.4],
-      retentionSeries: [56.2, 55.9, 55.4, 55.1, 54.9, 54.7, 54.6, 54.8],
-      revenueSeries: [129, 154, 144, 174, 186, 181, 199, 218]
-    },
-    '28d': {
-      label: 'Last 28 days',
-      views: 642800,
-      viewsDelta: '+19.6% vs 28d',
-      watchTimeHours: 74600,
-      watchDelta: '+17.2% vs 28d',
-      subscribersNet: 4320,
-      subscribersGained: 4890,
-      subscribersLost: 570,
-      subsDelta: '+15.4% vs 28d',
-      ctr: 6.3,
-      ctrDelta: '+0.7% vs 28d',
-      avgViewDurationLabel: '07:49',
-      avdDelta: '+18s vs 28d',
-      retentionPct: 54.8,
-      retentionDelta: '+1.6% vs 28d',
-      estimatedRevenue: 4860,
-      revenueDelta: '+18.9% vs 28d',
-      blendedRpm: 7.56,
-      scale: 1,
-      labels: ['Wk 1', 'Wk 2', 'Wk 3', 'Wk 4'],
-      viewsSeries: [134000, 151300, 167600, 189900],
-      watchSeries: [15550, 17570, 19450, 22030],
-      subsSeries: [855, 1005, 1155, 1305],
-      ctrSeries: [5.7, 6.0, 6.2, 6.3],
-      retentionSeries: [53.2, 54.0, 54.6, 54.8],
-      revenueSeries: [1013, 1143, 1267, 1437]
-    },
-    '90d': {
-      label: 'Last 90 days',
-      views: 1840000,
-      viewsDelta: '+31.2% vs 90d',
-      watchTimeHours: 214500,
-      watchDelta: '+28.5% vs 90d',
-      subscribersNet: 12650,
-      subscribersGained: 14180,
-      subscribersLost: 1530,
-      subsDelta: '+24.1% vs 90d',
-      ctr: 6.1,
-      ctrDelta: '+0.8% vs 90d',
-      avgViewDurationLabel: '07:38',
-      avdDelta: '+26s vs 90d',
-      retentionPct: 53.9,
-      retentionDelta: '+2.4% vs 90d',
-      estimatedRevenue: 13920,
-      revenueDelta: '+29.4% vs 90d',
-      blendedRpm: 7.57,
-      scale: 2.86,
-      labels: ['D10', 'D20', 'D30', 'D45', 'D60', 'D70', 'D80', 'D90'],
-      viewsSeries: [172000, 189000, 204000, 219000, 238000, 256000, 271000, 291000],
-      watchSeries: [20050, 22030, 23780, 25530, 27740, 29840, 31590, 33940],
-      subsSeries: [1120, 1260, 1390, 1510, 1640, 1790, 1910, 2030],
-      ctrSeries: [5.3, 5.5, 5.7, 5.8, 5.9, 6.0, 6.0, 6.1],
-      retentionSeries: [51.4, 51.9, 52.4, 52.9, 53.2, 53.5, 53.7, 53.9],
-      revenueSeries: [1301, 1430, 1543, 1657, 1800, 1937, 2050, 2202]
-    },
-    '365d': {
-      label: 'Last 365 days',
-      views: 6180000,
-      viewsDelta: '+64.0% YoY',
-      watchTimeHours: 718000,
-      watchDelta: '+58.2% YoY',
-      subscribersNet: 34900,
-      subscribersGained: 38900,
-      subscribersLost: 4000,
-      subsDelta: '+51.4% YoY',
-      ctr: 5.9,
-      ctrDelta: '+1.1% YoY',
-      avgViewDurationLabel: '07:24',
-      avdDelta: '+41s YoY',
-      retentionPct: 52.6,
-      retentionDelta: '+3.8% YoY',
-      estimatedRevenue: 46840,
-      revenueDelta: '+61.5% YoY',
-      blendedRpm: 7.58,
-      scale: 9.61,
-      labels: ['Dec', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov'],
-      viewsSeries: [290000, 335000, 360000, 395000, 428000, 465000, 510000, 558000, 612000, 684000, 745000, 798000],
-      watchSeries: [33690, 38920, 41820, 45890, 49720, 54020, 59250, 64830, 71100, 79470, 86550, 92740],
-      subsSeries: [1640, 1890, 2040, 2230, 2410, 2630, 2880, 3150, 3450, 3860, 4210, 4510],
-      ctrSeries: [4.8, 5.0, 5.2, 5.3, 5.5, 5.6, 5.7, 5.8, 5.8, 5.9, 5.9, 5.9],
-      retentionSeries: [48.8, 49.4, 49.9, 50.4, 51.0, 51.5, 51.9, 52.1, 52.3, 52.4, 52.5, 52.6],
-      revenueSeries: [2198, 2539, 2729, 2994, 3244, 3524, 3865, 4229, 4639, 5184, 5647, 6048]
-    }
-  };
-
-  const p = presets[range] || presets['28d'];
-
-  const trafficSources = [
-    {
-      id: 'browse',
-      name: 'Browse Features',
-      sharePct: 42,
-      views: Math.round(p.views * 0.42),
-      ctr: Number((p.ctr + 0.8).toFixed(1)),
-      retentionPct: 57.4
-    },
-    {
-      id: 'search',
-      name: 'YouTube Search',
-      sharePct: 26,
-      views: Math.round(p.views * 0.26),
-      ctr: Number((p.ctr + 0.3).toFixed(1)),
-      retentionPct: 61.2
-    },
-    {
-      id: 'suggested',
-      name: 'Suggested Videos',
-      sharePct: 18,
-      views: Math.round(p.views * 0.18),
-      ctr: Number((p.ctr - 0.9).toFixed(1)),
-      retentionPct: 49.6
-    },
-    {
-      id: 'shorts',
-      name: 'Shorts Feed',
-      sharePct: 10,
-      views: Math.round(p.views * 0.1),
-      ctr: 4.9,
-      retentionPct: 81.5
-    },
-    {
-      id: 'external',
-      name: 'External & Direct',
-      sharePct: 4,
-      views: Math.round(p.views * 0.04),
-      ctr: 6.8,
-      retentionPct: 53.0
-    }
-  ];
-
-  const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const slots = ['6–9a', '9–12p', '12–3p', '3–6p', '6–9p', '9–12a'];
-  const scoreMatrix = [
-    [42, 58, 72, 78, 66, 38],
-    [48, 69, 86, 89, 71, 41],
-    [52, 74, 88, 84, 75, 46],
-    [55, 79, 98, 94, 81, 49],
-    [50, 71, 82, 79, 68, 44],
-    [61, 85, 83, 74, 62, 39],
-    [57, 77, 81, 76, 65, 42]
-  ];
-  const formatBySlot = ['Shorts', 'Long-form', 'Long-form', 'Long-form', 'Shorts', 'Shorts'];
-
-  const buildMatrix = (boost = 0) =>
-    days.map((day, dIdx) =>
-      slots.map((slot, sIdx) => {
-        const raw = Math.min(99, Math.max(25, scoreMatrix[dIdx][sIdx] + boost));
-        const level = raw >= 88 ? 5 : raw >= 76 ? 4 : raw >= 64 ? 3 : raw >= 50 ? 2 : 1;
-        const velocityLift = `+${Math.round((raw - 40) * 0.58)}%`;
-        return {
-          day,
-          slot,
-          dayIdx: dIdx,
-          slotIdx: sIdx,
-          score: raw,
-          level,
-          velocityLift,
-          bestFormat: formatBySlot[sIdx]
-        };
-      })
-    );
-
-  const heatmapMatrix = buildMatrix(0);
-  const subHeatmapMatrix = buildMatrix(-2);
-
-  const baseVideos = [
-    {
-      id: 'vid-local-agents',
-      seoVideoId: 'vid-local-agents',
-      title: 'Local AI Coding Agents: I Replaced Cloud Copilots in 15 Min',
-      targetKeyword: 'local ai coding agents',
-      hookText: '100% LOCAL AI',
-      format: 'Long-form',
-      publishedAgo: '14 days ago',
-      duration: '15:30',
-      gradient: 'linear-gradient(135deg, #1e293b, #334155)',
-      baseViews: 218000,
-      baseWatchHours: 29200,
-      ctr: 7.4,
-      ctrDelta: '+2.2%',
-      retentionPct: 58.6,
-      avgViewDuration: '09:05',
-      baseSubs: 1840,
-      subsPer1k: 8.4,
-      rpm: 11.4,
-      verdict: 'good',
-      verdictText: '10.9× Outlier',
-      retentionPoints: [100, 81, 72, 66, 62, 58, 53, 45, 36],
-      dipIndex: 2,
-      dipNote: 'Strong 81% 30s hook; gentle step-down during local install at 04:00.',
-      trafficSplit: [
-        { label: 'Browse Features', pct: 48 },
-        { label: 'YouTube Search', pct: 25 },
-        { label: 'Suggested Videos', pct: 21 },
-        { label: 'External', pct: 6 }
-      ],
-      avgWatchBeforeSub: '06:42',
-      subSourceSplit: [
-        { label: 'Video Watch Page', pct: 68 },
-        { label: 'End Screen Subscribe', pct: 19 },
-        { label: 'Channel Page', pct: 13 }
-      ]
-    },
-    {
-      id: 'vid-claude-subagents',
-      seoVideoId: 'vid-claude-subagents',
-      title: 'My Production Claude Code Workflow (Subagents + Tests)',
-      targetKeyword: 'claude code workflow',
-      hookText: 'PRO WORKFLOW',
-      format: 'Long-form',
-      publishedAgo: '9 days ago',
-      duration: '14:05',
-      gradient: 'linear-gradient(135deg, #3b0764, #6b21a8)',
-      baseViews: 146000,
-      baseWatchHours: 18400,
-      ctr: 6.9,
-      ctrDelta: '+1.7%',
-      retentionPct: 56.2,
-      avgViewDuration: '07:54',
-      baseSubs: 1090,
-      subsPer1k: 7.5,
-      rpm: 10.8,
-      verdict: 'good',
-      verdictText: 'High RPM',
-      retentionPoints: [100, 77, 68, 63, 59, 55, 49, 41, 33],
-      dipIndex: 3,
-      dipNote: 'Viewers rewatched subagent prompt handoff between 06:00 and 08:00.',
-      trafficSplit: [
-        { label: 'Browse Features', pct: 44 },
-        { label: 'YouTube Search', pct: 29 },
-        { label: 'Suggested Videos', pct: 22 },
-        { label: 'External', pct: 5 }
-      ],
-      avgWatchBeforeSub: '05:48',
-      subSourceSplit: [
-        { label: 'Video Watch Page', pct: 64 },
-        { label: 'End Screen Subscribe', pct: 23 },
-        { label: 'Channel Page', pct: 13 }
-      ]
-    },
-    {
-      id: 'vid-cursor-rules',
-      seoVideoId: 'vid-local-agents',
-      title: '7 Cursor + MCP Rules That Cut Token Waste by 60%',
-      targetKeyword: 'cursor mcp rules',
-      hookText: '-60% TOKENS',
-      format: 'Long-form',
-      publishedAgo: '21 days ago',
-      duration: '11:48',
-      gradient: 'linear-gradient(135deg, #0f172a, #1e3a8a)',
-      baseViews: 104000,
-      baseWatchHours: 12100,
-      ctr: 6.2,
-      ctrDelta: '+1.0%',
-      retentionPct: 54.1,
-      avgViewDuration: '06:23',
-      baseSubs: 680,
-      subsPer1k: 6.5,
-      rpm: 9.8,
-      verdict: 'good',
-      verdictText: 'Steady Search',
-      retentionPoints: [100, 74, 65, 60, 56, 51, 46, 38, 29],
-      dipIndex: 4,
-      dipNote: 'Evergreen search traffic holds 61% retention past minute 6.',
-      trafficSplit: [
-        { label: 'YouTube Search', pct: 46 },
-        { label: 'Browse Features', pct: 32 },
-        { label: 'Suggested Videos', pct: 17 },
-        { label: 'External', pct: 5 }
-      ],
-      avgWatchBeforeSub: '05:10',
-      subSourceSplit: [
-        { label: 'Video Watch Page', pct: 71 },
-        { label: 'End Screen Subscribe', pct: 17 },
-        { label: 'Channel Page', pct: 12 }
-      ]
-    },
-    {
-      id: 'vid-mcp-guide',
-      seoVideoId: 'vid-mcp-guide',
-      title: 'MCP Server Guide',
-      targetKeyword: 'mcp server tutorial',
-      hookText: 'MCP GUIDE',
-      format: 'Long-form',
-      publishedAgo: '5 days ago',
-      duration: '12:18',
-      gradient: 'linear-gradient(135deg, #1e1b4b, #312e81)',
-      baseViews: 32400,
-      baseWatchHours: 3680,
-      ctr: 3.4,
-      ctrDelta: '-1.8%',
-      retentionPct: 48.2,
-      avgViewDuration: '05:55',
-      baseSubs: 190,
-      subsPer1k: 5.9,
-      rpm: 8.6,
-      verdict: 'fix',
-      verdictText: 'Fix Title / CTR',
-      retentionPoints: [100, 68, 56, 44, 47, 45, 41, 34, 24],
-      dipIndex: 3,
-      dipNote: '12-point drop at 04:00 boilerplate walkthrough + low 3.4% browse CTR.',
-      trafficSplit: [
-        { label: 'YouTube Search', pct: 41 },
-        { label: 'Browse Features', pct: 31 },
-        { label: 'Suggested Videos', pct: 23 },
-        { label: 'External', pct: 5 }
-      ],
-      avgWatchBeforeSub: '04:55',
-      subSourceSplit: [
-        { label: 'Video Watch Page', pct: 62 },
-        { label: 'End Screen Subscribe', pct: 21 },
-        { label: 'Channel Page', pct: 17 }
-      ]
-    },
-    {
-      id: 'vid-short-bench',
-      seoVideoId: 'vid-local-agents',
-      title: 'M4 Max Local LLM Speed Test in 45 Seconds',
-      targetKeyword: 'm4 max local llm',
-      hookText: '92 TOKENS/SEC',
-      format: 'Shorts',
-      publishedAgo: '6 days ago',
-      duration: '0:48',
-      gradient: 'linear-gradient(135deg, #064e3b, #047857)',
-      baseViews: 94200,
-      baseWatchHours: 1120,
-      ctr: 5.1,
-      ctrDelta: '+0.4%',
-      retentionPct: 84.5,
-      avgViewDuration: '0:41',
-      baseSubs: 340,
-      subsPer1k: 3.6,
-      rpm: 0.09,
-      verdict: 'good',
-      verdictText: '84.5% Viewed',
-      retentionPoints: [100, 95, 92, 89, 86, 84, 82, 80, 78],
-      dipIndex: 1,
-      dipNote: 'Strong loop replay pushed average percentage viewed above 84%.',
-      trafficSplit: [
-        { label: 'Shorts Feed', pct: 86 },
-        { label: 'Channel Page', pct: 8 },
-        { label: 'YouTube Search', pct: 4 },
-        { label: 'External', pct: 2 }
-      ],
-      avgWatchBeforeSub: '0:39',
-      subSourceSplit: [
-        { label: 'Shorts Feed', pct: 82 },
-        { label: 'Channel Page', pct: 12 },
-        { label: 'Video Watch Page', pct: 6 }
-      ]
-    },
-    {
-      id: 'vid-short-mcp',
-      seoVideoId: 'vid-mcp-guide',
-      title: 'Why Every AI App Uses MCP Now (Explained Fast)',
-      targetKeyword: 'what is mcp',
-      hookText: 'WHY MCP WINS',
-      format: 'Shorts',
-      publishedAgo: '12 days ago',
-      duration: '0:54',
-      gradient: 'linear-gradient(135deg, #312e81, #4338ca)',
-      baseViews: 48200,
-      baseWatchHours: 610,
-      ctr: 4.7,
-      ctrDelta: '-0.2%',
-      retentionPct: 78.2,
-      avgViewDuration: '0:42',
-      baseSubs: 180,
-      subsPer1k: 3.7,
-      rpm: 0.09,
-      verdict: 'info',
-      verdictText: 'Shorts Funnel',
-      retentionPoints: [100, 91, 86, 82, 79, 76, 73, 70, 67],
-      dipIndex: 2,
-      dipNote: 'Top funnel discovery Short driving viewers to long-form MCP guide.',
-      trafficSplit: [
-        { label: 'Shorts Feed', pct: 82 },
-        { label: 'YouTube Search', pct: 10 },
-        { label: 'Channel Page', pct: 6 },
-        { label: 'External', pct: 2 }
-      ],
-      avgWatchBeforeSub: '0:40',
-      subSourceSplit: [
-        { label: 'Shorts Feed', pct: 79 },
-        { label: 'Channel Page', pct: 14 },
-        { label: 'Video Watch Page', pct: 7 }
-      ]
-    }
-  ];
-
-  const videos = baseVideos.map((v) => {
-    const views = Math.max(1200, Math.round(v.baseViews * p.scale));
-    const watchTimeHours = Math.max(80, Math.round(v.baseWatchHours * p.scale));
-    const subsGained = Math.max(24, Math.round(v.baseSubs * p.scale));
-    const estRevenue = Math.round((views / 1000) * v.rpm);
-    return {
-      ...v,
-      views,
-      watchTimeHours,
-      subsGained,
-      estRevenue,
-      estRevenueLow: Math.round(estRevenue * 0.84),
-      estRevenueHigh: Math.round(estRevenue * 1.18)
-    };
-  });
-
-  return {
-    mode: isLive ? 'Live API' : 'Demo Mode',
-    range,
-    rangeLabel: p.label,
-    channel: {
-      handle: '@creatorlab',
-      totalSubscribers: 41280,
-      avgLongRpm: 10.2,
-      avgShortsRpm: 0.09,
-      benchmarkCtr: 5.2,
-      benchmarkRetention: 49.0
-    },
-    summary: {
-      views: p.views,
-      viewsDelta: p.viewsDelta,
-      watchTimeHours: p.watchTimeHours,
-      watchDelta: p.watchDelta,
-      subscribersNet: p.subscribersNet,
-      subscribersGained: p.subscribersGained,
-      subscribersLost: p.subscribersLost,
-      subsDelta: p.subsDelta,
-      ctr: p.ctr,
-      ctrDelta: p.ctrDelta,
-      avgViewDurationLabel: p.avgViewDurationLabel,
-      avdDelta: p.avdDelta,
-      retentionPct: p.retentionPct,
-      retentionDelta: p.retentionDelta,
-      estimatedRevenue: p.estimatedRevenue,
-      revenueDelta: p.revenueDelta,
-      blendedRpm: p.blendedRpm
-    },
-    trends: {
-      labels: p.labels,
-      views: p.viewsSeries,
-      watchTime: p.watchSeries,
-      subscribers: p.subsSeries,
-      ctr: p.ctrSeries,
-      retention: p.retentionSeries,
-      revenue: p.revenueSeries
-    },
-    trafficSources,
-    retentionCurve: {
-      labels: ['0:00', '0:30', '2:00', '4:00', '6:00', '8:00', '10:00', '12:00', '14:00'],
-      channel: [100, 76, 67, 58, 55, 51, 45, 38, 31],
-      benchmark: [100, 68, 56, 48, 43, 39, 34, 28, 22],
-      hook30s: 76,
-      midHold: 58,
-      endHold: 31,
-      dipIndex: 3,
-      note: '76% 30s hook beats 68% niche benchmark; slight dip at 04:00 setup.'
-    },
-    heatmap: {
-      days,
-      slots,
-      matrix: heatmapMatrix,
-      topSlots: [
-        { day: 'Thu', slot: '12–3p', score: 98, velocityLift: '+34%', bestFormat: 'Long-form' },
-        { day: 'Thu', slot: '3–6p', score: 94, velocityLift: '+31%', bestFormat: 'Long-form' },
-        { day: 'Tue', slot: '3–6p', score: 89, velocityLift: '+28%', bestFormat: 'Long-form' }
-      ]
-    },
-    videos,
-    subscribers: {
-      who: {
-        returningPct: 38,
-        newPct: 62,
-        repeatLift: '2.8×',
-        topPersona: 'AI Engineers & Builders',
-        personaShare: 54,
-        geographies: [
-          { label: 'United States', pct: 44 },
-          { label: 'United Kingdom', pct: 12 },
-          { label: 'Germany', pct: 9 },
-          { label: 'Canada', pct: 8 },
-          { label: 'India', pct: 7 }
-        ],
-        ages: [
-          { label: '25–34 yrs', pct: 46 },
-          { label: '18–24 yrs', pct: 24 },
-          { label: '35–44 yrs', pct: 21 },
-          { label: '45+ yrs', pct: 9 }
-        ],
-        devices: [
-          { label: 'Desktop / Web', pct: 63 },
-          { label: 'Mobile App', pct: 29 },
-          { label: 'TV / Tablet', pct: 8 }
-        ],
-        interests: ['Local LLMs', 'MCP Servers', 'Claude Code', 'TypeScript Agents', 'Dev Tooling']
-      },
-      when: {
-        peakWindow: 'Thu 12–3p EST',
-        peakMultiplier: '2.4×',
-        first48hPct: 58,
-        postPublishWindows: [
-          { label: '0–24 hours', pct: 37 },
-          { label: '24–48 hours', pct: 21 },
-          { label: 'Days 3–7', pct: 24 },
-          { label: 'Day 8+ Evergreen', pct: 18 }
-        ],
-        heatmap: {
-          days,
-          slots,
-          matrix: subHeatmapMatrix,
-          topSlots: [
-            { day: 'Thu', slot: '12–3p', score: 96, velocityLift: '+32%', bestFormat: 'Long-form' },
-            { day: 'Thu', slot: '3–6p', score: 92, velocityLift: '+30%', bestFormat: 'Long-form' },
-            { day: 'Tue', slot: '3–6p', score: 87, velocityLift: '+27%', bestFormat: 'Long-form' }
-          ]
-        }
-      },
-      sources: [
-        { label: 'Video Watch Page', pct: 64 },
-        { label: 'Shorts Feed', pct: 17 },
-        { label: 'End Screens & Pinned Links', pct: 11 },
-        { label: 'Channel Page', pct: 8 }
-      ]
-    }
-  };
-}
-
-function buildDemoCommentReply(prompt, context = {}) {
-  const voice = ['direct', 'friendly', 'concise'].includes(String(context.voice))
-    ? String(context.voice)
-    : 'direct';
-  const seed = Math.abs(Number(context.seed || 0));
-  const rawAuthor = String(context.author || '').trim();
-  const handle = rawAuthor ? (rawAuthor.startsWith('@') ? rawAuthor : `@${rawAuthor}`) : '';
-  const text = String(prompt || '').toLowerCase();
-  const topic = String(context.topic || '');
-  const toneLabel = {
-    direct: 'Direct & Practical',
-    friendly: 'Friendly Builder',
-    concise: 'Short & Crisp'
-  }[voice];
-
-  const inbox = buildCommentsInboxPayload(false, null);
-  const matched = inbox.comments.find((c) => c.id === context.commentId);
-  if (matched && matched.defaultDrafts?.[voice] && seed === 0) {
-    const reply = matched.defaultDrafts[voice];
-    return { voice, toneLabel, reply, text: reply };
-  }
-
-  let bank;
-  if (/mcp|inspector|transport|stdio|port|docker/.test(text) || topic === 'MCP Setup') {
-    bank = {
-      direct: [
-        `${handle} Use stdio transport in claude_desktop_config.json and run npx @modelcontextprotocol/inspector first to verify tool schemas.`,
-        `${handle} Pin the absolute python/node binary path in your MCP config — GUI clients skip shell PATH overrides.`
-      ],
-      friendly: [
-        `Great catch ${handle}! Try testing your server with MCP Inspector first — happy to drop the exact JSON snippet if you get stuck.`,
-        `Appreciate you building along ${handle}! Using the full binary path usually clears that up fast.`
-      ],
-      concise: [
-        `Test with MCP Inspector first and use absolute binary paths in config.`,
-        `Switch to stdio transport and verify your tool schema via MCP Inspector.`
-      ]
-    };
-  } else if (/m4|ram|quant|ollama|qwen|gpu|memory|benchmark/.test(text) || topic === 'Local LLMs') {
-    bank = {
-      direct: [
-        `${handle} On 32GB unified memory, Qwen 2.5 Coder 14B Q4_K_M hits ~42 tok/s with a 16K context window.`,
-        `${handle} Keep context capped at 16K and offload KV cache to Metal — zero swapping even with Docker running.`
-      ],
-      friendly: [
-        `Thanks for testing it ${handle}! Qwen 14B Q4_K_M is the sweet spot on 32GB Macs — let me know what tok/s you see.`,
-        `Awesome question ${handle}! Cap context at 16K and Metal handles the rest cleanly.`
-      ],
-      concise: [
-        `Go with Qwen 14B Q4_K_M and cap context at 16K for smooth Metal speeds.`,
-        `14B Q4_K_M fits cleanly in 32GB with room left for your IDE.`
-      ]
-    };
-  } else if (/claude|subagent|worktree|rule|cursor/.test(text) || topic === 'Claude Code') {
-    bank = {
-      direct: [
-        `${handle} Put repo invariants in CLAUDE.md and scope subagents to read-only research — cuts redundant file reads by ~55%.`,
-        `${handle} Keep each rule file under 60 lines and trigger test runners only on the changed module.`
-      ],
-      friendly: [
-        `Glad that workflow clicked ${handle}! Keeping CLAUDE.md tight and scoping subagents saves a ton of context.`,
-        `So glad it helped ${handle}! Let me know if you want a deep dive on parallel worktree subagents next.`
-      ],
-      concise: [
-        `Keep CLAUDE.md under 60 lines and scope subagents strictly to read-only passes.`,
-        `Scoped subagents + concise project rules cut token burn in half.`
-      ]
-    };
-  } else if (/audio|fast|intro|slow|skip|chapter|pacing|music/.test(text) || context.sentiment === 'critical') {
-    bank = {
-      direct: [
-        `${handle} Fair feedback — I added timestamped chapters in the description and I am tightening the first 60s in the next video.`,
-        `${handle} Noted on pacing. The next upload jumps straight into the live terminal build in the first 15 seconds.`
-      ],
-      friendly: [
-        `Thanks for the honest feedback ${handle}! Adding clearer chapters right away and tightening the intro on the next build.`,
-        `Really appreciate you calling that out ${handle} — we are trimming setup talk in the next upload.`
-      ],
-      concise: [
-        `Fair point — tightening the intro pacing starting with the next upload.`,
-        `Noted! Added jump chapters below and trimming setup time in the next video.`
-      ]
-    };
-  } else {
-    bank = {
-      direct: [
-        `${handle} Good question — starter repo and full config are linked at the top of the description. Let me know which step breaks.`,
-        `${handle} Adding that comparison to the upcoming roadmap — testing real repo latency and failure recovery side-by-side.`
-      ],
-      friendly: [
-        `Thanks for watching ${handle}! Grab the starter repo in the description and tell me what you are building with it.`,
-        `Love this idea ${handle} — adding it to the upcoming testing queue!`
-      ],
-      concise: [
-        `Starter repo is linked in the top description — appreciate you watching!`,
-        `Added to the build queue — stay tuned for the follow-up breakdown.`
-      ]
-    };
-  }
-
-  const options = bank[voice] || bank.direct;
-  const reply = options[seed % options.length].trim();
-  return { voice, toneLabel, reply, text: reply };
-}
-
-function buildCommentsInboxPayload(isLive, postedRepliesMap) {
-  const baseComments = [
-    {
-      id: 'cmt-1',
-      parentId: 'cmt-1',
-      author: '@devon_builds',
-      initials: 'DB',
-      avatarTone: 'accent',
-      videoId: 'vid-mcp-guide',
-      videoTitle: 'MCP Server Architecture in 10 Minutes',
-      text: 'Followed your stdio setup at 04:12, but Claude Desktop throws ENOENT on uv. Should I use the absolute binary path?',
-      publishedAt: '18m ago',
-      likes: 42,
-      isQuestion: true,
-      isSuperfan: true,
-      priorComments: 9,
-      sentiment: 'neutral',
-      topic: 'MCP Setup',
-      priority: 98,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@devon_builds Yes — GUI apps skip your shell PATH, so put the full `which uv` path in claude_desktop_config.json.',
-        friendly: 'Great catch @devon_builds! GUI apps do not inherit shell PATH — drop your full `which uv` path in the config and it boots right up.',
-        concise: 'Yes, use the full `which uv` binary path in claude_desktop_config.json.'
-      }
-    },
-    {
-      id: 'cmt-2',
-      parentId: 'cmt-2',
-      author: '@priya_ai',
-      initials: 'PA',
-      avatarTone: 'good',
-      videoId: 'vid-local-agents',
-      videoTitle: 'I Replaced My Coding Workflow With Local AI Agents',
-      text: 'Running this on a 32GB M4 MacBook Pro. Should I pick Qwen 2.5 Coder 14B or 32B for multi-file tool calls?',
-      publishedAt: '44m ago',
-      likes: 31,
-      isQuestion: true,
-      isSuperfan: true,
-      priorComments: 6,
-      sentiment: 'positive',
-      topic: 'Local LLMs',
-      priority: 95,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@priya_ai Stick with 14B Q4_K_M on 32GB — you get ~40 tok/s and room for a 16K context window without swap.',
-        friendly: 'Awesome setup @priya_ai! 14B Q4_K_M is the sweet spot on 32GB so your IDE and Metal stay snappy.',
-        concise: 'Use 14B Q4_K_M on 32GB for fast ~40 tok/s tool calls without memory swap.'
-      }
-    },
-    {
-      id: 'cmt-3',
-      parentId: 'cmt-3',
-      author: '@marcus_ship',
-      initials: 'MS',
-      avatarTone: 'fix',
-      videoId: 'vid-mcp-guide',
-      videoTitle: 'MCP Server Architecture in 10 Minutes',
-      text: 'The first 3 minutes felt rushed compared to your agents video, and the terminal font was small on mobile.',
-      publishedAt: '1h ago',
-      likes: 19,
-      isQuestion: false,
-      isSuperfan: false,
-      priorComments: 2,
-      sentiment: 'critical',
-      topic: 'Pacing & Audio',
-      priority: 91,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@marcus_ship Fair feedback — bumping terminal font to 20pt and slowing down the schema walkthrough in Part 2.',
-        friendly: 'Really appreciate the honest note @marcus_ship! Increasing terminal zoom for mobile and pacing out the setup better in the next upload.',
-        concise: 'Fair point — bumping terminal font size and slowing down setup pacing in the next video.'
-      }
-    },
-    {
-      id: 'cmt-4',
-      parentId: 'cmt-4',
-      author: '@linus_stack',
-      initials: 'LS',
-      avatarTone: 'accent',
-      videoId: 'vid-claude-rules',
-      videoTitle: '5 Claude Code Rules That Cut Token Waste',
-      text: 'Can you make a follow-up video showing how you run parallel git worktrees with subagents without merge conflicts?',
-      publishedAt: '2h ago',
-      likes: 58,
-      isQuestion: true,
-      isSuperfan: true,
-      priorComments: 12,
-      sentiment: 'positive',
-      topic: 'Video Requests',
-      priority: 89,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@linus_stack Filming that exact parallel worktree + scoped-lock pattern for an upcoming follow-up.',
-        friendly: 'Love that request @linus_stack! Putting parallel git worktrees + subagent locks onto the build queue.',
-        concise: 'Great idea — adding a dedicated parallel git worktrees + subagents walkthrough to the build queue.'
-      }
-    },
-    {
-      id: 'cmt-5',
-      parentId: 'cmt-5',
-      author: '@hana_rust',
-      initials: 'HR',
-      avatarTone: 'good',
-      videoId: 'vid-m4-bench',
-      videoTitle: 'Best Local Coding Models on M4 Max',
-      text: 'Did you disable Spotlight and Xcode indexing during the tok/s runs, or was this real-world background load?',
-      publishedAt: '3h ago',
-      likes: 16,
-      isQuestion: true,
-      isSuperfan: false,
-      priorComments: 3,
-      sentiment: 'neutral',
-      topic: 'Local LLMs',
-      priority: 86,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@hana_rust Real-world load — VS Code, Docker, and browser open so the numbers reflect normal daily coding.',
-        friendly: 'Great question @hana_rust! Ran everything with VS Code and Docker open so the benchmarks match real workdays.',
-        concise: 'Real-world load with VS Code and Docker running so speeds match daily use.'
-      }
-    },
-    {
-      id: 'cmt-6',
-      parentId: 'cmt-6',
-      author: '@kev_ops',
-      initials: 'KO',
-      avatarTone: 'accent',
-      videoId: 'vid-claude-rules',
-      videoTitle: '5 Claude Code Rules That Cut Token Waste',
-      text: 'Rule #3 alone dropped our daily API spend from $14 to $5.20 across a 90K-line TypeScript monorepo.',
-      publishedAt: '4h ago',
-      likes: 64,
-      isQuestion: false,
-      isSuperfan: true,
-      priorComments: 7,
-      sentiment: 'positive',
-      topic: 'Claude Code',
-      priority: 82,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@kev_ops Huge win on a 90K-line monorepo — glad the read-before-edit scoping cut your token overhead.',
-        friendly: 'Love hearing real numbers like that @kev_ops! Cutting spend by >60% on a 90K-line repo is awesome.',
-        concise: 'Awesome result on a 90K-line monorepo — glad Rule #3 delivered!'
-      }
-    },
-    {
-      id: 'cmt-7',
-      parentId: 'cmt-7',
-      author: '@nina_ml',
-      initials: 'NM',
-      avatarTone: 'problem',
-      videoId: 'vid-mcp-guide',
-      videoTitle: 'MCP Server Architecture in 10 Minutes',
-      text: 'Stuck on step 3: MCP Inspector hangs at "Connecting..." over SSE. Is the Docker port flag missing from the README?',
-      publishedAt: '5h ago',
-      likes: 23,
-      isQuestion: true,
-      isSuperfan: false,
-      priorComments: 1,
-      sentiment: 'critical',
-      topic: 'MCP Setup',
-      priority: 88,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@nina_ml Good catch — add `-p 3001:3001` and bind `0.0.0.0` instead of `localhost` inside Docker. Updating the README right away.',
-        friendly: 'Thanks for flagging that @nina_ml! Bind `0.0.0.0` with `-p 3001:3001` in Docker — updating the README now.',
-        concise: 'Bind `0.0.0.0` and expose `-p 3001:3001` in Docker — updating the README now.'
-      }
-    },
-    {
-      id: 'cmt-8',
-      parentId: 'cmt-8',
-      author: '@tomas_v',
-      initials: 'TV',
-      avatarTone: 'good',
-      videoId: 'vid-local-agents',
-      videoTitle: 'I Replaced My Coding Workflow With Local AI Agents',
-      text: 'Would love a template repo with your exact Ollama + MCP + test runner hooks ready to clone.',
-      publishedAt: '6h ago',
-      likes: 29,
-      isQuestion: false,
-      isSuperfan: true,
-      priorComments: 5,
-      sentiment: 'positive',
-      topic: 'Video Requests',
-      priority: 80,
-      answered: false,
-      creatorReply: null,
-      defaultDrafts: {
-        direct: '@tomas_v Starter template is live now — check the top link in the description for the docker-compose + MCP hooks.',
-        friendly: 'Got you covered @tomas_v! Added the clean Ollama + MCP starter repo to the top of the description.',
-        concise: 'Just linked the starter repo with Ollama + MCP hooks in the description!'
-      }
-    },
-    {
-      id: 'cmt-9',
-      parentId: 'cmt-9',
-      author: '@sara_dev',
-      initials: 'SD',
-      avatarTone: 'good',
-      videoId: 'vid-local-agents',
-      videoTitle: 'I Replaced My Coding Workflow With Local AI Agents',
-      text: 'Tested your diff-check hook on our staging repo — caught two broken imports before CI even kicked off.',
-      publishedAt: '1d ago',
-      likes: 37,
-      isQuestion: false,
-      isSuperfan: true,
-      priorComments: 8,
-      sentiment: 'positive',
-      topic: 'Claude Code',
-      priority: 72,
-      answered: true,
-      creatorReply: {
-        author: '@creatorlab',
-        text: 'Love that @sara_dev — pre-commit typechecks catch 80% of agent drift before CI.',
-        postedAt: '22h ago'
-      },
-      defaultDrafts: {
-        direct: '@sara_dev Pre-commit typechecks catch most agent drift before CI.',
-        friendly: 'So glad it saved a broken CI build @sara_dev!',
-        concise: 'Awesome — local pre-commit checks are huge for agent reliability.'
-      }
-    },
-    {
-      id: 'cmt-10',
-      parentId: 'cmt-10',
-      author: '@jules_eng',
-      initials: 'JE',
-      avatarTone: 'accent',
-      videoId: 'vid-mcp-guide',
-      videoTitle: 'MCP Server Architecture in 10 Minutes',
-      text: 'Cleanest explanation of Resources vs Tools I have seen yet. Bookmarked for our backend team.',
-      publishedAt: '1d ago',
-      likes: 45,
-      isQuestion: false,
-      isSuperfan: false,
-      priorComments: 4,
-      sentiment: 'positive',
-      topic: 'MCP Setup',
-      priority: 68,
-      answered: true,
-      creatorReply: {
-        author: '@creatorlab',
-        text: 'Thanks @jules_eng! Keeping Resources read-only and Tools side-effectful keeps schemas clean.',
-        postedAt: '20h ago'
-      },
-      defaultDrafts: {
-        direct: '@jules_eng Keeping Resources read-only and Tools side-effectful keeps schemas clean.',
-        friendly: 'Appreciate the share with your team @jules_eng!',
-        concise: 'Thanks for sharing — glad the Resources vs Tools split helped!'
-      }
-    },
-    {
-      id: 'cmt-11',
-      parentId: 'cmt-11',
-      author: '@alex_chen',
-      initials: 'AC',
-      avatarTone: 'fix',
-      videoId: 'vid-m4-bench',
-      videoTitle: 'Best Local Coding Models on M4 Max',
-      text: 'Can you include DeepSeek R1 Distill 32B in the next quantization comparison?',
-      publishedAt: '2d ago',
-      likes: 28,
-      isQuestion: true,
-      isSuperfan: false,
-      priorComments: 2,
-      sentiment: 'positive',
-      topic: 'Video Requests',
-      priority: 64,
-      answered: true,
-      creatorReply: {
-        author: '@creatorlab',
-        text: 'Queued up for the upcoming M4 Max re-test alongside Qwen 2.5 Coder 32B.',
-        postedAt: '1d ago'
-      },
-      defaultDrafts: {
-        direct: '@alex_chen Queued up for the upcoming M4 Max re-test.',
-        friendly: 'Already queued for the upcoming M4 Max benchmark @alex_chen!',
-        concise: 'Added DeepSeek R1 Distill 32B to the next benchmark run.'
-      }
-    },
-    {
-      id: 'cmt-12',
-      parentId: 'cmt-12',
-      author: '@omar_sys',
-      initials: 'OS',
-      avatarTone: 'good',
-      videoId: 'vid-claude-rules',
-      videoTitle: '5 Claude Code Rules That Cut Token Waste',
-      text: 'Do these rules work identically inside Cursor .cursorrules or only Claude Code CLI?',
-      publishedAt: '2d ago',
-      likes: 21,
-      isQuestion: true,
-      isSuperfan: false,
-      priorComments: 3,
-      sentiment: 'neutral',
-      topic: 'Claude Code',
-      priority: 60,
-      answered: true,
-      creatorReply: {
-        author: '@creatorlab',
-        text: 'Rules 1–4 translate 1:1 to .cursor/rules/*.mdc; only subagent dispatch is Claude Code specific.',
-        postedAt: '2d ago'
-      },
-      defaultDrafts: {
-        direct: '@omar_sys Rules 1–4 map 1:1 to .cursor/rules/*.mdc; subagent dispatch is CLI-specific.',
-        friendly: 'Mostly yes @omar_sys — Rules 1–4 drop straight into .cursor/rules!',
-        concise: 'Rules 1–4 work in .cursor/rules; subagent routing is Claude Code only.'
-      }
-    }
-  ];
-
-  const comments = baseComments.map((c) => {
-    const override = postedRepliesMap?.get(c.id);
-    if (!override) return c;
-    return {
-      ...c,
-      answered: true,
-      creatorReply: override
-    };
-  });
-
-  const videos = [
-    { id: 'vid-mcp-guide', title: 'MCP Server Architecture in 10 Minutes' },
-    { id: 'vid-local-agents', title: 'I Replaced My Coding Workflow With Local AI Agents' },
-    { id: 'vid-claude-rules', title: '5 Claude Code Rules That Cut Token Waste' },
-    { id: 'vid-m4-bench', title: 'Best Local Coding Models on M4 Max' }
-  ];
-
-  return {
-    mode: isLive ? 'Live API' : 'Demo Mode',
-    channel: '@creatorlab',
-    replyVelocityLift: '+19%',
-    avgResponseTime: '42m avg',
-    videos,
-    comments
-  };
-}
-
 server.listen(PORT, HOST, () => {
   console.log(`Youlyx production server bound strictly to http://${HOST}:${PORT}`);
+  runStartupSnapshotsIfNeeded();
 });
