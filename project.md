@@ -132,5 +132,8 @@
   - Real YouTube caption fetcher + Retention-to-Transcript Drop-Off Diagnostics (`server/transcripts.mjs`), wired into `GET /api/youtube/transcripts`, `GET /api/youtube/video-inspect`, Analytics Depth UI (`src/views/analytics.js`), and MCP.
   - Background VPH & Packaging History snapshot tracker (`video_vph_snapshots`, `packaging_changes`, `GET /api/packaging-history`, `POST /api/snapshots/run`, batched 1-unit/50-videos scheduler).
   - Local YouTube Studio Extension Bridge (`studio.youtube.com` live title SEO + opt-in local Impressions/CTR sync via `POST /api/ext/studio-sync`, merged into Today/Analytics/Inspect/MCP + 1-click Track Channel on `youtube.com/watch` via `POST /api/ext/track-competitor`).
-- [ ] **Phase 3 (Next): Full Creator OS & Community Ecosystem**
-  - Opt-in write-back with Change History rollback, multi-turn tool-calling AI Coach, local FFmpeg Shorts clipper, ComfyUI/Imagen Thumbnail Lab, and shareable Niche Packs / `npx youlyx`.
+- [x] **Phase 3: Full Creator OS & Community Ecosystem** *(Completed & Verified)*
+  - Opt-in Write Mode (`POST /api/settings/write-mode`, safe Read-Only default) with live `videos.update`, `comments.insert`, persistent `metadata_change_log`, and **1-Click Rollback** (`POST /api/youtube/video/rollback`, `GET /api/change-history`).
+  - Multi-turn, channel-grounded **AI Coach** (`src/views/coach.js`, `coach_messages` SQLite table, `/api/coach/history|chat|clear`).
+  - Offline **Thumbnail Packaging Preview Lab** (Desktop/Mobile/Sidebar + Dark/Light + Grayscale + Squint Blur) + BYO Image Gen proxy (`POST /api/image/generate`).
+  - Shareable **Community Niche Packs** (`GET /api/niche-pack/export`, `POST /api/niche-pack/import`), **Local FFmpeg 9:16 Shorts Clipper** (`server/media.mjs`, `/api/media/capabilities|clip`), and 1-command CLI launcher (`bin/youlyx.mjs` -> `npx youlyx` / `npx youlyx mcp`).

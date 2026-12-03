@@ -20,9 +20,12 @@ import {
   fetchLiveSimilarChannels,
   fetchLiveKeywordAnalysis,
   fetchYouTubeSuggestions,
-  fetchVideosBatchStats
+  fetchVideosBatchStats,
+  updateYouTubeVideoMetadata,
+  postYouTubeCommentReply
 } from './youtube-live.mjs';
 import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
+import { findFfmpegBinary, buildVerticalClipArgs, runLocalClipExport } from './media.mjs';
 import {
   CACHE_TTL_MS,
   GLOBAL_DAILY_QUOTA_BUDGET,
@@ -74,7 +77,15 @@ import {
   listPackagingChanges,
   upsertStudioMetrics,
   getStudioMetricsMap,
-  getStudioMetric
+  getStudioMetric,
+  recordMetadataChange,
+  getMetadataChange,
+  listMetadataChanges,
+  addCoachMessage,
+  listCoachMessages,
+  clearCoachMessages,
+  buildNichePack,
+  importNichePackProfileAndKeywords
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -439,6 +450,130 @@ function setStoredLlmApiKey(apiKey) {
     return;
   }
   setConfig('llm_api_key_enc', encryptObject({ apiKey: clean }));
+}
+
+function isWriteModeEnabled() {
+  return getConfig('write_mode_enabled', '0') === '1';
+}
+
+function getImageGenConfig() {
+  const provider = (
+    getConfig('image_provider', '') ||
+    String(process.env.YOULYX_IMAGE_PROVIDER || 'openai-compatible')
+  ).trim();
+  const baseUrl = (
+    getConfig('image_base_url', '') ||
+    String(process.env.YOULYX_IMAGE_BASE_URL || '') ||
+    getLlmConfig().baseUrl
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const apiKey = String(process.env.YOULYX_IMAGE_API_KEY || '').trim() || getLlmConfig().apiKey;
+  const model = (
+    getConfig('image_model', '') ||
+    String(process.env.YOULYX_IMAGE_MODEL || '')
+  ).trim();
+  const localEndpoint = isLocalLlmUrl(baseUrl);
+  const configured =
+    provider === 'gemini'
+      ? Boolean(apiKey && model)
+      : Boolean(baseUrl && model && (apiKey || localEndpoint));
+  return {
+    configured,
+    provider,
+    baseUrl,
+    apiKey,
+    model,
+    localEndpoint
+  };
+}
+
+function buildChannelIntelligenceSummary(channelId) {
+  const ch = getChannel(channelId);
+  if (!ch) return 'No connected YouTube channel yet.';
+  const today = getChannelCache(channelId, 'yt:today');
+  const studioMap = getStudioMetricsMap(channelId);
+  const vphMap = computeTrueVphMap(channelId);
+  const outliers = getStoredOutliers(channelId, ch.formatProfile).slice(0, 5);
+  const mined = getMinedQuestions(channelId);
+  const pkgChanges = listPackagingChanges(channelId, 5);
+
+  const lines = [
+    `Channel: ${ch.title} (${ch.handle}) | Subs: ${ch.subscribers} | Median views: ${ch.medianViews} | Format: ${ch.formatProfile} | Niche: ${ch.nicheContext || 'Not specified'}`
+  ];
+  if (studioMap.__channel__?.ctrPct) {
+    lines.push(
+      `Studio Sync Channel CTR: ${studioMap.__channel__.ctrPct}% (${studioMap.__channel__.impressions} impressions)`
+    );
+  }
+  if (Array.isArray(today?.videos) && today.videos.length > 0) {
+    lines.push('Recent Uploads:');
+    for (const v of today.videos.slice(0, 6)) {
+      const vid = v.videoId || v.id;
+      const vph = vphMap[vid]?.vph ? ` | ${vphMap[vid].vph} VPH` : '';
+      const ctr = studioMap[vid]?.ctrPct ? ` | ${studioMap[vid].ctrPct}% CTR` : '';
+      lines.push(`- "${String(v.title || '').slice(0, 90)}" (${v.views || 0} views${vph}${ctr})`);
+    }
+  }
+  if (outliers.length > 0) {
+    lines.push('Top Niche Outliers:');
+    for (const o of outliers) {
+      lines.push(`- [${o.outlierScore}x] "${String(o.title || '').slice(0, 80)}" by ${o.channelHandle} (${o.views} views)`);
+    }
+  }
+  if (Array.isArray(mined.questions) && mined.questions.length > 0) {
+    lines.push('Top Viewer Questions:');
+    for (const q of mined.questions.slice(0, 4)) {
+      lines.push(`- ${String(q.question || q.topic || '').slice(0, 100)}`);
+    }
+  }
+  if (pkgChanges.length > 0) {
+    lines.push(`Recent Packaging Changes Detected: ${pkgChanges.length}`);
+  }
+  return lines.join('\n');
+}
+
+async function callLlmChatMessages({ messages, maxTokensOverride = null }) {
+  const cfg = getLlmConfig();
+  if (!cfg.configured) {
+    const err = new Error(cfg.error);
+    err.status = 503;
+    err.needsProvider = true;
+    throw err;
+  }
+  const counters = getDailyCounters();
+  if (counters.llmCallsUsed >= cfg.dailyCap) {
+    const err = new Error(`Daily LLM call cap reached (${counters.llmCallsUsed}/${cfg.dailyCap}).`);
+    err.status = 429;
+    err.capHit = true;
+    throw err;
+  }
+  const maxTokens = maxTokensOverride
+    ? Math.max(1, Math.min(cfg.maxTokens, Math.floor(maxTokensOverride)))
+    : cfg.maxTokens;
+  const callsToday = incrementLlmCounter();
+
+  const resp = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {})
+    },
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: maxTokens,
+      messages
+    })
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    const err = new Error(`LLM API error (HTTP ${resp.status}): ${errText.slice(0, 140)}`);
+    err.status = resp.status >= 400 && resp.status < 600 ? resp.status : 502;
+    throw err;
+  }
+  const data = await resp.json();
+  const content = String(data?.choices?.[0]?.message?.content || '').trim();
+  return { content, model: cfg.model, callsToday, dailyCap: cfg.dailyCap };
 }
 
 function getExtToken() {
@@ -1249,8 +1384,405 @@ const server = http.createServer(async (req, res) => {
       snapshots: {
         intervalMinutes: SNAPSHOT_INTERVAL_MINUTES
       },
+      writeMode: {
+        enabled: isWriteModeEnabled()
+      },
+      imageGen: {
+        configured: getImageGenConfig().configured,
+        provider: getImageGenConfig().provider,
+        model: getImageGenConfig().model
+      },
+      media: findFfmpegBinary(),
       categories: YOUTUBE_CATEGORIES
     });
+  }
+
+  // 2f. Opt-In Write Mode Toggle (defaults to safe Read-Only)
+  if (req.method === 'POST' && url.pathname === '/api/settings/write-mode') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const enabled = Boolean(body.enabled);
+    setConfig('write_mode_enabled', enabled ? '1' : '0');
+    return sendJson(res, 200, { ok: true, enabled });
+  }
+
+  // 2g. Persistent Change History (metadata write snapshots + detected packaging diffs)
+  if (req.method === 'GET' && url.pathname === '/api/change-history') {
+    const channelId = String(url.searchParams.get('channelId') || getSelectedChannelId()).trim();
+    const limit = Number(url.searchParams.get('limit') || 50);
+    return sendJson(res, 200, {
+      ok: true,
+      channelId,
+      writeModeEnabled: isWriteModeEnabled(),
+      metadataChanges: channelId ? listMetadataChanges(channelId, limit) : [],
+      packagingChanges: channelId ? listPackagingChanges(channelId, limit) : []
+    });
+  }
+
+  // 2h. Opt-In Live YouTube Video Metadata Update (snapshots before-state for 1-click rollback)
+  if (req.method === 'POST' && url.pathname === '/api/youtube/video/update') {
+    if (!isWriteModeEnabled()) {
+      return sendJson(res, 403, {
+        ok: false,
+        writeModeRequired: true,
+        error: 'Read-Only mode is active. Enable Write Mode in Settings to push live edits to YouTube.'
+      });
+    }
+    const { channelId, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !token) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a YouTube channel in Settings first.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const videoId = String(body.videoId || '').trim();
+    if (!videoId) {
+      return sendJson(res, 400, { ok: false, error: 'Missing videoId.' });
+    }
+    try {
+      assertQuotaAvailable(51);
+      const recorder = makeQuotaRecorder(channelId);
+      const updated = await updateYouTubeVideoMetadata(
+        token,
+        {
+          videoId,
+          title: body.title,
+          description: body.description,
+          tags: Array.isArray(body.tags) ? body.tags : undefined
+        },
+        recorder
+      );
+      const changeEntry = recordMetadataChange(channelId, {
+        videoId,
+        videoTitle: updated.after.title,
+        field: String(body.field || 'Metadata'),
+        before: updated.before,
+        after: updated.after,
+        pushedLive: true
+      });
+      clearChannelCache(channelId);
+      return sendJson(res, 200, { ok: true, ...updated, changeEntry });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Failed to update video metadata.')
+      });
+    }
+  }
+
+  // 2i. 1-Click Rollback of Metadata Change
+  if (req.method === 'POST' && url.pathname === '/api/youtube/video/rollback') {
+    if (!isWriteModeEnabled()) {
+      return sendJson(res, 403, {
+        ok: false,
+        writeModeRequired: true,
+        error: 'Enable Write Mode in Settings to push a rollback to YouTube.'
+      });
+    }
+    const { channelId, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !token) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a YouTube channel in Settings first.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const change = getMetadataChange(channelId, Number(body.changeId || 0));
+    if (!change) {
+      return sendJson(res, 404, { ok: false, error: 'Change history entry not found.' });
+    }
+    try {
+      assertQuotaAvailable(51);
+      const recorder = makeQuotaRecorder(channelId);
+      const restored = await updateYouTubeVideoMetadata(
+        token,
+        {
+          videoId: change.videoId,
+          title: change.before.title,
+          description: change.before.description,
+          tags: change.before.tags
+        },
+        recorder
+      );
+      const rollbackEntry = recordMetadataChange(channelId, {
+        videoId: change.videoId,
+        videoTitle: restored.after.title,
+        field: 'Rollback',
+        before: restored.before,
+        after: restored.after,
+        pushedLive: true
+      });
+      clearChannelCache(channelId);
+      return sendJson(res, 200, { ok: true, restored, rollbackEntry });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Rollback failed.')
+      });
+    }
+  }
+
+  // 2j. Opt-In Live Comment Reply Posting
+  if (req.method === 'POST' && url.pathname === '/api/youtube/comments/reply') {
+    if (!isWriteModeEnabled()) {
+      return sendJson(res, 403, {
+        ok: false,
+        writeModeRequired: true,
+        error: 'Read-Only mode is active. Enable Write Mode in Settings to post live comment replies.'
+      });
+    }
+    const { channelId, token } = await resolveActiveChannelContext(url);
+    if (!channelId || !token) {
+      return sendJson(res, 401, { ok: false, error: 'Connect a YouTube channel first.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    try {
+      assertQuotaAvailable(50);
+      const recorder = makeQuotaRecorder(channelId);
+      const posted = await postYouTubeCommentReply(
+        token,
+        { parentId: body.parentId, textOriginal: body.text },
+        recorder
+      );
+      clearChannelCache(channelId);
+      return sendJson(res, 200, { ok: true, posted });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Failed to post comment reply.')
+      });
+    }
+  }
+
+  // 2k. Multi-Turn Channel-Grounded AI Coach (persistent SQLite thread)
+  if (req.method === 'GET' && url.pathname === '/api/coach/history') {
+    const channelId = String(url.searchParams.get('channelId') || getSelectedChannelId()).trim();
+    return sendJson(res, 200, {
+      ok: true,
+      channelId,
+      messages: channelId ? listCoachMessages(channelId, 40) : []
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/coach/clear') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const channelId = String(body.channelId || getSelectedChannelId()).trim();
+    if (channelId) clearCoachMessages(channelId);
+    return sendJson(res, 200, { ok: true, messages: [] });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/coach/chat') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const channelId = String(body.channelId || getSelectedChannelId()).trim() || '__global__';
+    const userText = String(body.message || '').trim().slice(0, 2000);
+    if (!userText) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a question for AI Coach.' });
+    }
+
+    const intelBlock = buildChannelIntelligenceSummary(channelId === '__global__' ? '' : channelId);
+    const prior = listCoachMessages(channelId, 10).map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content
+    }));
+
+    const systemContent = [
+      'You are Youlyx AI Coach, an evidence-first YouTube strategist.',
+      'Ground advice strictly in the real channel data below. Never invent metrics.',
+      'Give concrete packaging, hook, retention, and topic advice tailored to this creator—avoid generic clickbait.',
+      '',
+      '--- LIVE CHANNEL CONTEXT ---',
+      intelBlock
+    ].join('\n');
+
+    try {
+      const llmRes = await callLlmChatMessages({
+        messages: [
+          { role: 'system', content: systemContent },
+          ...prior,
+          { role: 'user', content: userText }
+        ]
+      });
+      const userMsg = addCoachMessage(channelId, { role: 'user', content: userText });
+      const assistantMsg = addCoachMessage(channelId, {
+        role: 'assistant',
+        content: llmRes.content,
+        model: llmRes.model
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        model: llmRes.model,
+        userMessage: userMsg,
+        assistantMessage: assistantMsg,
+        messages: listCoachMessages(channelId, 40)
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 502), {
+        ok: false,
+        needsProvider: Boolean(err?.needsProvider),
+        capHit: Boolean(err?.capHit),
+        error: String(err?.message || 'AI Coach request failed.')
+      });
+    }
+  }
+
+  // 2l. BYO Image Generation Proxy (Gemini Imagen or OpenAI-compatible /images/generations)
+  if (req.method === 'POST' && url.pathname === '/api/image/generate') {
+    const imgCfg = getImageGenConfig();
+    if (!imgCfg.configured) {
+      return sendJson(res, 503, {
+        ok: false,
+        needsProvider: true,
+        error: 'Configure YOULYX_IMAGE_PROVIDER, YOULYX_IMAGE_MODEL, and API key (or local base URL) in .env.'
+      });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const prompt = String(body.prompt || '').trim().slice(0, 1000);
+    if (!prompt) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a thumbnail concept prompt.' });
+    }
+    try {
+      if (imgCfg.provider === 'gemini') {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(imgCfg.model)}:predict?key=${encodeURIComponent(imgCfg.apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              instances: [{ prompt }],
+              parameters: { sampleCount: 1, aspectRatio: '16:9' }
+            })
+          }
+        );
+        if (!resp.ok) throw new Error(`Gemini Imagen error (HTTP ${resp.status}).`);
+        const json = await resp.json();
+        const b64 = json?.predictions?.[0]?.bytesBase64Encoded;
+        if (!b64) throw new Error('Image provider returned no image bytes.');
+        return sendJson(res, 200, {
+          ok: true,
+          provider: 'gemini',
+          model: imgCfg.model,
+          imageDataUrl: `data:image/png;base64,${b64}`
+        });
+      }
+
+      const resp = await fetch(`${imgCfg.baseUrl}/images/generations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(imgCfg.apiKey ? { Authorization: `Bearer ${imgCfg.apiKey}` } : {})
+        },
+        body: JSON.stringify({
+          model: imgCfg.model,
+          prompt,
+          size: '1792x1024',
+          response_format: 'b64_json'
+        })
+      });
+      if (!resp.ok) throw new Error(`Image API error (HTTP ${resp.status}).`);
+      const json = await resp.json();
+      const first = json?.data?.[0] || {};
+      const imageDataUrl = first.b64_json
+        ? `data:image/png;base64,${first.b64_json}`
+        : first.url || '';
+      if (!imageDataUrl) throw new Error('Image API returned empty output.');
+      return sendJson(res, 200, {
+        ok: true,
+        provider: imgCfg.provider,
+        model: imgCfg.model,
+        imageDataUrl
+      });
+    } catch (err) {
+      return sendJson(res, 502, {
+        ok: false,
+        error: String(err?.message || 'Thumbnail image generation failed.')
+      });
+    }
+  }
+
+  // 2m. Community Niche Pack Export & Import
+  if (req.method === 'GET' && url.pathname === '/api/niche-pack/export') {
+    const channelId = String(url.searchParams.get('channelId') || getSelectedChannelId()).trim();
+    const pack = channelId ? buildNichePack(channelId) : null;
+    if (!pack) {
+      return sendJson(res, 404, { ok: false, error: 'Connect a channel before exporting a Niche Pack.' });
+    }
+    return sendJson(res, 200, { ok: true, pack });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/niche-pack/import') {
+    const channelId = getSelectedChannelId();
+    if (!channelId) {
+      return sendJson(res, 400, { ok: false, error: 'Connect a channel first to import a Niche Pack.' });
+    }
+    const body = await readJsonBody(req).catch(() => ({}));
+    const pack = body.pack && typeof body.pack === 'object' ? body.pack : body;
+    const imported = importNichePackProfileAndKeywords(channelId, pack);
+    if (!imported.ok) {
+      return sendJson(res, 400, imported);
+    }
+
+    // Best-effort live competitor resolution (up to 5 channels to protect daily quota)
+    let competitorsAdded = 0;
+    const token = await getValidAccessTokenForChannel(channelId).catch(() => null);
+    if (token && imported.competitorHandles.length > 0) {
+      const recorder = makeQuotaRecorder(channelId);
+      for (const handle of imported.competitorHandles.slice(0, 5)) {
+        try {
+          assertQuotaAvailable(3);
+          const fetched = await fetchLiveCompetitorChannel(token, handle, recorder);
+          upsertNicheChannel(channelId, fetched.competitor, fetched.videos);
+          competitorsAdded += 1;
+        } catch {
+          // Skip invalid handles or quota limits cleanly
+        }
+      }
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      channel: imported.channel,
+      keywordsImported: imported.keywordsImported,
+      competitorsAdded,
+      competitorHandlesQueued: imported.competitorHandles.length
+    });
+  }
+
+  // 2n. Local FFmpeg Shorts Clipper Capabilities & Safe Export
+  if (req.method === 'GET' && url.pathname === '/api/media/capabilities') {
+    return sendJson(res, 200, {
+      ok: true,
+      ffmpeg: findFfmpegBinary(),
+      exportsDir: path.join(rootDir, 'exports')
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/media/clip') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const startSec = Number(body.startSec || 0);
+    const durationSec = Number(body.durationSec || 30);
+    const cropMode = body.cropMode === 'blur-bg' ? 'blur-bg' : 'center';
+    const outputName = String(body.outputName || 'youlyx-short');
+    const exportsDir = path.join(rootDir, 'exports');
+
+    if (body.dryRun) {
+      const args = buildVerticalClipArgs({
+        inputPath: String(body.inputPath || 'input.mp4'),
+        outputPath: path.join(exportsDir, `${outputName.replace(/[^a-zA-Z0-9_-]+/g, '-')}.mp4`),
+        startSec,
+        durationSec,
+        cropMode
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        dryRun: true,
+        args,
+        commandPreview: `ffmpeg ${args.join(' ')}`
+      });
+    }
+
+    const result = await runLocalClipExport({
+      inputPath: body.inputPath,
+      startSec,
+      durationSec,
+      outputName,
+      cropMode,
+      exportsDir
+    });
+    return sendJson(res, result.ok ? 200 : 400, result);
   }
 
   // 2d. Packaging History & True VPH Velocity

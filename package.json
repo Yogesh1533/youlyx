@@ -5,6 +5,7 @@
   "description": "Youlyx — Local-first, open-source YouTube creator intelligence suite and MV3 Chrome Extension",
   "type": "module",
   "bin": {
+    "youlyx": "./bin/youlyx.mjs",
     "youlyx-mcp": "./server/mcp.mjs"
   },
   "engines": {

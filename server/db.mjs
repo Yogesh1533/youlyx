@@ -269,6 +269,27 @@ db.exec(`
     synced_at TEXT NOT NULL,
     PRIMARY KEY (channel_id, video_id)
   );
+
+  CREATE TABLE IF NOT EXISTS metadata_change_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    video_title TEXT NOT NULL DEFAULT '',
+    field TEXT NOT NULL DEFAULT 'Metadata',
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    pushed_live INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS coach_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
 `);
 
 export function currentUtcDay() {
@@ -1575,4 +1596,190 @@ export function listChannelComments(channelId, limit = 50) {
     sentiment: r.sentiment,
     answered: Boolean(r.answered)
   }));
+}
+
+// 15. PERSISTENT METADATA CHANGE LOG & ROLLBACK SNAPSHOTS
+export function recordMetadataChange(
+  channelId,
+  { videoId, videoTitle = '', field = 'Metadata', before = {}, after = {}, pushedLive = false } = {}
+) {
+  if (!channelId || !videoId) return null;
+  const nowIso = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO metadata_change_log (
+         channel_id, video_id, video_title, field, before_json, after_json, pushed_live, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      String(channelId),
+      String(videoId),
+      String(videoTitle || ''),
+      String(field || 'Metadata'),
+      JSON.stringify(before || {}),
+      JSON.stringify(after || {}),
+      pushedLive ? 1 : 0,
+      nowIso
+    );
+  return getMetadataChange(channelId, Number(info.lastInsertRowid));
+}
+
+export function getMetadataChange(channelId, changeId) {
+  if (!channelId || !changeId) return null;
+  const r = db
+    .prepare('SELECT * FROM metadata_change_log WHERE channel_id = ? AND id = ?')
+    .get(String(channelId), Number(changeId));
+  if (!r) return null;
+  return {
+    id: r.id,
+    channelId: r.channel_id,
+    videoId: r.video_id,
+    videoTitle: r.video_title,
+    field: r.field,
+    before: JSON.parse(r.before_json || '{}'),
+    after: JSON.parse(r.after_json || '{}'),
+    pushedLive: Boolean(r.pushed_live),
+    createdAt: r.created_at
+  };
+}
+
+export function listMetadataChanges(channelId, limit = 50) {
+  if (!channelId) return [];
+  const rows = db
+    .prepare(
+      `SELECT * FROM metadata_change_log
+       WHERE channel_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(String(channelId), Math.max(1, Math.min(200, Number(limit) || 50)));
+  return rows.map((r) => ({
+    id: r.id,
+    channelId: r.channel_id,
+    videoId: r.video_id,
+    videoTitle: r.video_title,
+    field: r.field,
+    before: JSON.parse(r.before_json || '{}'),
+    after: JSON.parse(r.after_json || '{}'),
+    pushedLive: Boolean(r.pushed_live),
+    createdAt: r.created_at
+  }));
+}
+
+// 16. MULTI-TURN AI COACH THREADS (per channel)
+export function addCoachMessage(channelId, { role, content, model = '' } = {}) {
+  if (!channelId || !role || !content) return null;
+  const nowIso = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO coach_messages (channel_id, role, content, model, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(String(channelId), String(role), String(content), String(model || ''), nowIso);
+  return {
+    id: Number(info.lastInsertRowid),
+    channelId: String(channelId),
+    role: String(role),
+    content: String(content),
+    model: String(model || ''),
+    createdAt: nowIso
+  };
+}
+
+export function listCoachMessages(channelId, limit = 40) {
+  if (!channelId) return [];
+  const rows = db
+    .prepare(
+      `SELECT * FROM coach_messages
+       WHERE channel_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(String(channelId), Math.max(1, Math.min(100, Number(limit) || 40)));
+  return rows.reverse().map((r) => ({
+    id: r.id,
+    channelId: r.channel_id,
+    role: r.role,
+    content: r.content,
+    model: r.model,
+    createdAt: r.created_at
+  }));
+}
+
+export function clearCoachMessages(channelId) {
+  if (!channelId) return;
+  db.prepare('DELETE FROM coach_messages WHERE channel_id = ?').run(String(channelId));
+}
+
+// 17. SHAREABLE COMMUNITY NICHE PACKS (Zero private tokens or personal analytics)
+export function buildNichePack(channelId) {
+  const ch = getChannel(channelId);
+  if (!ch) return null;
+  const competitors = listNicheChannels(channelId).map((c) => ({
+    handle: c.handle,
+    channelId: c.competitorChannelId,
+    title: c.title
+  }));
+  const keywords = listChannelKeywords(channelId).map((k) => k.keyword);
+  return {
+    schemaVersion: 1,
+    exportedBy: 'youlyx',
+    exportedAt: new Date().toISOString(),
+    name: `${ch.nicheContext || ch.title || 'Creator'} Niche Pack`,
+    profile: {
+      formatProfile: ch.formatProfile,
+      nicheContext: ch.nicheContext,
+      categoryId: ch.categoryId,
+      regionCode: ch.regionCode
+    },
+    competitors,
+    keywords
+  };
+}
+
+export function importNichePackProfileAndKeywords(channelId, pack = {}) {
+  if (!channelId || !pack || typeof pack !== 'object') {
+    return { ok: false, error: 'Invalid niche pack JSON.' };
+  }
+  const prof = pack.profile && typeof pack.profile === 'object' ? pack.profile : {};
+  const updatedChannel = updateChannelProfile(channelId, {
+    formatProfile: prof.formatProfile,
+    nicheContext: typeof prof.nicheContext === 'string' ? prof.nicheContext : undefined,
+    categoryId: prof.categoryId,
+    regionCode: prof.regionCode
+  });
+
+  const rawKeywords = Array.isArray(pack.keywords) ? pack.keywords : [];
+  let keywordsImported = 0;
+  for (const kw of rawKeywords.slice(0, 50)) {
+    const clean = String(kw || '').trim().slice(0, 100);
+    if (!clean) continue;
+    saveKeywordResult(channelId, {
+      keyword: clean,
+      opportunityScore: 50,
+      verdictStatus: 'fix',
+      verdictText: 'Imported',
+      suggestionCount: 0,
+      suggestionRank: 0,
+      medianViews: 0,
+      medianSubs: 0,
+      suggestions: [],
+      topVideos: []
+    });
+    keywordsImported += 1;
+  }
+
+  const competitorHandles = Array.isArray(pack.competitors)
+    ? pack.competitors
+        .map((c) => String(typeof c === 'string' ? c : c?.handle || c?.channelId || '').trim())
+        .filter(Boolean)
+        .slice(0, 30)
+    : [];
+
+  return {
+    ok: true,
+    channel: updatedChannel,
+    keywordsImported,
+    competitorHandles
+  };
 }

@@ -58,6 +58,12 @@ export const NAV_GROUPS = [
         groupLabel: 'Create'
       },
       {
+        id: 'ai-coach',
+        label: 'AI Coach',
+        icon: 'sparkles',
+        groupLabel: 'Create'
+      },
+      {
         id: 'titles',
         label: 'Titles',
         icon: 'type',

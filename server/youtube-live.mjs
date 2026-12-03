@@ -1523,3 +1523,112 @@ export async function fetchLiveTranscriptsPayload(accessToken, requestedVideoId,
     byVideo
   };
 }
+
+// Opt-in YouTube Write Helpers (only called when user explicitly enables Write Mode in Settings)
+export async function updateYouTubeVideoMetadata(
+  accessToken,
+  { videoId, title, description, tags },
+  recordQuota
+) {
+  const cleanId = String(videoId || '').trim();
+  if (!cleanId) throw new Error('Missing videoId for update.');
+
+  // 1. Fetch current snippet so categoryId & before snapshot are exact
+  const currentRes = await ytJson(
+    `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${encodeURIComponent(cleanId)}`,
+    accessToken,
+    'youtube.videos.list (pre-update)',
+    1,
+    recordQuota
+  );
+  const existing = currentRes?.items?.[0];
+  if (!existing?.snippet) {
+    throw new Error(`Video ${cleanId} not found on this channel.`);
+  }
+
+  const before = {
+    title: existing.snippet.title || '',
+    description: existing.snippet.description || '',
+    tags: Array.isArray(existing.snippet.tags) ? existing.snippet.tags : [],
+    categoryId: existing.snippet.categoryId || '28'
+  };
+
+  const nextSnippet = {
+    title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 100) : before.title,
+    description: typeof description === 'string' ? description.slice(0, 5000) : before.description,
+    tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 30) : before.tags,
+    categoryId: before.categoryId
+  };
+
+  const updateRes = await fetch(
+    'https://www.googleapis.com/youtube/v3/videos?part=snippet',
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        id: cleanId,
+        snippet: nextSnippet
+      })
+    }
+  );
+  recordQuota('youtube.videos.update', 50, false, updateRes.ok ? 'OK' : `HTTP_${updateRes.status}`);
+
+  if (!updateRes.ok) {
+    const errJson = await updateRes.json().catch(() => null);
+    const msg = errJson?.error?.message || `YouTube videos.update failed (HTTP ${updateRes.status}).`;
+    const err = new Error(msg);
+    err.status = updateRes.status;
+    throw err;
+  }
+
+  return { videoId: cleanId, before, after: nextSnippet };
+}
+
+export async function postYouTubeCommentReply(
+  accessToken,
+  { parentId, textOriginal },
+  recordQuota
+) {
+  const cleanParent = String(parentId || '').trim();
+  const cleanText = String(textOriginal || '').trim().slice(0, 10000);
+  if (!cleanParent || !cleanText) {
+    throw new Error('Both parentId and reply text are required.');
+  }
+
+  const replyRes = await fetch(
+    'https://www.googleapis.com/youtube/v3/comments?part=snippet',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        snippet: {
+          parentId: cleanParent,
+          textOriginal: cleanText
+        }
+      })
+    }
+  );
+  recordQuota('youtube.comments.insert', 50, false, replyRes.ok ? 'OK' : `HTTP_${replyRes.status}`);
+
+  if (!replyRes.ok) {
+    const errJson = await replyRes.json().catch(() => null);
+    const msg = errJson?.error?.message || `YouTube comments.insert failed (HTTP ${replyRes.status}).`;
+    const err = new Error(msg);
+    err.status = replyRes.status;
+    throw err;
+  }
+
+  const posted = await replyRes.json();
+  return {
+    id: posted.id || '',
+    parentId: cleanParent,
+    text: cleanText,
+    publishedAt: posted?.snippet?.publishedAt || new Date().toISOString()
+  };
+}

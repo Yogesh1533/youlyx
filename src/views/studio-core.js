@@ -125,6 +125,18 @@ export function renderTitlesView() {
   `;
 }
 
+export const ThumbnailLabState = {
+  uploadedDataUrl: '',
+  draftTitle: '',
+  surfaceTheme: 'dark',
+  grayscale: false,
+  squintBlur: false,
+  genPrompt: '',
+  genLoading: false,
+  genImageUrl: '',
+  genError: ''
+};
+
 export function renderThumbnailsView() {
   const ch = ProviderState.selectedChannel;
   const formatProfile = ch?.formatProfile || 'longform';
@@ -270,16 +282,157 @@ export function renderThumbnailsView() {
               </section>`
       }
 
-      <section aria-label="Image Generation Empty State">
-        <div class="yx-section-head">
-          <h2 class="yx-section-title">Image Generation</h2>
+      <section aria-label="Local Thumbnail Packaging Lab" class="yx-card">
+        <div class="yx-card-top">
+          <span class="yx-eyebrow">PACKAGING PREVIEW LAB (100% LOCAL)</span>
+          ${VerdictBadge({ status: 'good', text: '3 Feed Sizes + Legibility' })}
         </div>
-        ${EmptyState({
-          line: 'Image generation provider is not configured.',
-          providerNote: 'Requires YOULYX_IMAGE_API_KEY in .env.',
-          actionLabel: 'Open Settings',
-          actionId: 'go-settings'
-        })}
+        <h2 class="yx-section-title" style="margin:6px 0">Test How Your Thumbnail &amp; Title Compete in Feed</h2>
+        <p class="yx-page-sub" style="margin-bottom:12px">
+          Upload any draft PNG/JPG/WebP or preview your selected upload across Desktop Home, Mobile Feed, and 168×94 Sidebar.
+        </p>
+
+        <div class="yx-grid-2" style="gap:12px;margin-bottom:14px">
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Draft Title</span>
+            <input
+              type="text"
+              id="yx-thumb-lab-title"
+              class="yx-select"
+              placeholder="Enter draft video title to check mobile truncation..."
+              value="${sanitizeText(ThumbnailLabState.draftTitle || selectedVideo?.title || '')}"
+            />
+          </label>
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Upload Local Thumbnail Draft (Optional)</span>
+            <input
+              type="file"
+              id="yx-thumb-lab-file"
+              class="yx-select"
+              accept="image/png,image/jpeg,image/webp"
+            />
+          </label>
+        </div>
+
+        <div class="yx-row-actions" style="flex-wrap:wrap;margin-bottom:14px">
+          <button
+            type="button"
+            class="yx-seg-btn ${ThumbnailLabState.surfaceTheme === 'dark' ? 'is-active' : ''}"
+            data-action="thumb-lab-surface"
+            data-payload="dark"
+          >
+            YouTube Dark
+          </button>
+          <button
+            type="button"
+            class="yx-seg-btn ${ThumbnailLabState.surfaceTheme === 'light' ? 'is-active' : ''}"
+            data-action="thumb-lab-surface"
+            data-payload="light"
+          >
+            YouTube Light
+          </button>
+          <button
+            type="button"
+            class="yx-seg-btn ${ThumbnailLabState.grayscale ? 'is-active' : ''}"
+            data-action="thumb-lab-toggle"
+            data-payload="grayscale"
+          >
+            Grayscale Contrast
+          </button>
+          <button
+            type="button"
+            class="yx-seg-btn ${ThumbnailLabState.squintBlur ? 'is-active' : ''}"
+            data-action="thumb-lab-toggle"
+            data-payload="squintBlur"
+          >
+            Squint Blur (4px)
+          </button>
+        </div>
+
+        ${(() => {
+          const previewSrc =
+            ThumbnailLabState.uploadedDataUrl ||
+            ThumbnailLabState.genImageUrl ||
+            (selectedVideo ? `https://i.ytimg.com/vi/${selectedVideo.id}/hqdefault.jpg` : '');
+          const previewTitle =
+            ThumbnailLabState.draftTitle || selectedVideo?.title || 'Your Video Title Preview';
+          const isLight = ThumbnailLabState.surfaceTheme === 'light';
+          const surfaceBg = isLight ? '#ffffff' : '#0f0f0f';
+          const surfaceFg = isLight ? '#0f0f0f' : '#f1f1f1';
+          const surfaceMuted = isLight ? '#606060' : '#aaaaaa';
+          const filters = [
+            ThumbnailLabState.grayscale ? 'grayscale(1)' : '',
+            ThumbnailLabState.squintBlur ? 'blur(4px)' : ''
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const imgFilterStyle = filters ? `filter:${filters};` : '';
+
+          if (!previewSrc) {
+            return `<p class="yx-text-muted">Upload a local thumbnail image above or connect a channel to preview.</p>`;
+          }
+
+          return `
+            <div style="background:${surfaceBg};color:${surfaceFg};padding:16px;border-radius:12px;border:1px solid var(--yx-border)">
+              <div class="yx-grid-3" style="gap:16px;align-items:start">
+                <div>
+                  <div style="font-size:12px;color:${surfaceMuted};margin-bottom:6px">DESKTOP HOME (360×202)</div>
+                  <img src="${sanitizeText(previewSrc)}" alt="Desktop preview" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:10px;${imgFilterStyle}" />
+                  <div style="font-weight:600;margin-top:8px;font-size:15px;line-height:1.35">${sanitizeText(previewTitle)}</div>
+                  <div style="font-size:12px;color:${surfaceMuted};margin-top:4px">${sanitizeText(ch?.title || 'Your Channel')} · 12K views · 2 hours ago</div>
+                </div>
+                <div>
+                  <div style="font-size:12px;color:${surfaceMuted};margin-bottom:6px">MOBILE FEED (320px)</div>
+                  <div style="max-width:260px">
+                    <img src="${sanitizeText(previewSrc)}" alt="Mobile preview" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;${imgFilterStyle}" />
+                    <div style="font-weight:600;margin-top:6px;font-size:14px;line-height:1.3">${sanitizeText(previewTitle.slice(0, 62))}${previewTitle.length > 62 ? '…' : ''}</div>
+                    <div style="font-size:11px;color:${surfaceMuted};margin-top:2px">${sanitizeText(ch?.handle || '@channel')} · 12K views</div>
+                  </div>
+                </div>
+                <div>
+                  <div style="font-size:12px;color:${surfaceMuted};margin-bottom:6px">SIDEBAR SUGGESTED (168×94)</div>
+                  <div style="display:flex;gap:8px;align-items:flex-start">
+                    <img src="${sanitizeText(previewSrc)}" alt="Sidebar preview" style="width:168px;height:94px;object-fit:cover;border-radius:6px;flex-shrink:0;${imgFilterStyle}" />
+                    <div>
+                      <div style="font-weight:600;font-size:13px;line-height:1.25">${sanitizeText(previewTitle.slice(0, 48))}${previewTitle.length > 48 ? '…' : ''}</div>
+                      <div style="font-size:11px;color:${surfaceMuted};margin-top:4px">${sanitizeText(ch?.title || 'Your Channel')}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+        })()}
+      </section>
+
+      <section aria-label="BYO Image Generation" class="yx-card">
+        <div class="yx-card-top">
+          <span class="yx-eyebrow">BYO IMAGE GENERATION (IMAGEN / OPENAI / LOCAL FLUX)</span>
+          ${VerdictBadge({
+            status: ProviderState.settingsConfig?.imageGen?.configured ? 'good' : 'fix',
+            text: ProviderState.settingsConfig?.imageGen?.configured
+              ? ProviderState.settingsConfig.imageGen.model || 'Ready'
+              : 'Configure in .env'
+          })}
+        </div>
+        <form id="yx-thumb-gen-form" class="yx-row-actions" style="margin-top:10px;gap:10px;flex-wrap:wrap">
+          <input
+            type="text"
+            id="yx-thumb-gen-prompt"
+            class="yx-select"
+            style="flex:1;min-width:240px"
+            placeholder="Describe a high-contrast 16:9 thumbnail concept (e.g. dramatic developer desk, glowing local server, 3-word bold hook)..."
+            value="${sanitizeText(ThumbnailLabState.genPrompt)}"
+          />
+          <button type="submit" class="yx-btn-ghost" ${ThumbnailLabState.genLoading ? 'disabled' : ''}>
+            ${ThumbnailLabState.genLoading ? 'Generating...' : 'Generate Draft'}
+          </button>
+        </form>
+        ${
+          ThumbnailLabState.genError
+            ? `<p class="yx-field-error" style="margin-top:8px" role="alert">${sanitizeText(ThumbnailLabState.genError)}</p>`
+            : ''
+        }
       </section>
     </div>
   `;

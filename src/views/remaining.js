@@ -358,20 +358,117 @@ export function renderScriptsView() {
  */
 export function renderStudioView() {
   const st = RemainingState.studio;
+  const media = ProviderState.settingsConfig?.media || {};
+  const clipState = RemainingState.clipper || {
+    inputPath: '',
+    startSec: 0,
+    durationSec: 30,
+    outputName: 'youlyx-short',
+    cropMode: 'center',
+    commandPreview: '',
+    lastOutput: '',
+    error: '',
+    running: false
+  };
+
+  const clipperCardHtml = `
+    <section class="yx-card" aria-label="Local FFmpeg Shorts Clipper">
+      <div class="yx-card-top">
+        <span class="yx-eyebrow">LOCAL FFMPEG 9:16 SHORTS CLIPPER</span>
+        ${VerdictBadge({
+          status: media.available ? 'good' : 'fix',
+          text: media.available ? 'FFmpeg Detected' : 'FFmpeg Not Installed'
+        })}
+      </div>
+      <h2 class="yx-section-title" style="margin:6px 0">Export 1080×1920 Vertical Clips Locally (Zero Credit Fees)</h2>
+      <p class="yx-page-sub" style="margin-bottom:12px">
+        ${
+          media.available
+            ? `${sanitizeText(media.version || 'FFmpeg ready')} · Saves directly to your local exports/ folder.`
+            : sanitizeText(media.installHint || 'Install FFmpeg locally (`brew install ffmpeg`) to export clips directly, or generate the command below.')
+        }
+      </p>
+      <form id="yx-clipper-form" class="yx-view-stack" style="gap:10px">
+        <div class="yx-grid-2" style="gap:10px">
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Local Video File Path (.mp4/.mov/.mkv)</span>
+            <input
+              type="text"
+              id="yx-clip-input"
+              class="yx-select"
+              placeholder="/path/to/your/long-video.mp4"
+              value="${sanitizeText(clipState.inputPath || '')}"
+            />
+          </label>
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Output Clip Name</span>
+            <input
+              type="text"
+              id="yx-clip-name"
+              class="yx-select"
+              placeholder="hook-clip-1"
+              value="${sanitizeText(clipState.outputName || 'youlyx-short')}"
+            />
+          </label>
+        </div>
+        <div class="yx-grid-3" style="gap:10px">
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Start Time (seconds)</span>
+            <input type="number" id="yx-clip-start" class="yx-select" min="0" value="${sanitizeText(String(clipState.startSec ?? 0))}" />
+          </label>
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Duration (3–180s)</span>
+            <input type="number" id="yx-clip-duration" class="yx-select" min="3" max="180" value="${sanitizeText(String(clipState.durationSec ?? 30))}" />
+          </label>
+          <label class="yx-video-cell-text">
+            <span class="yx-text-muted">Vertical Framing</span>
+            <select id="yx-clip-crop" class="yx-select">
+              <option value="center" ${clipState.cropMode !== 'blur-bg' ? 'selected' : ''}>Center 9:16 Crop</option>
+              <option value="blur-bg" ${clipState.cropMode === 'blur-bg' ? 'selected' : ''}>16:9 + Blurred 9:16 Backdrop</option>
+            </select>
+          </label>
+        </div>
+        <div class="yx-row-actions" style="flex-wrap:wrap">
+          <button type="button" class="yx-btn-ghost" data-action="clip-preview-cmd">Build FFmpeg Command</button>
+          <button type="submit" class="yx-btn-ghost" ${!media.available || clipState.running ? 'disabled' : ''}>
+            ${clipState.running ? 'Exporting Clip...' : 'Export 9:16 Short Locally'}
+          </button>
+        </div>
+      </form>
+      ${
+        clipState.commandPreview
+          ? `<pre style="margin-top:10px;padding:10px;border-radius:8px;background:var(--yx-elevated);overflow-x:auto;font-size:12px">${sanitizeText(clipState.commandPreview)}</pre>`
+          : ''
+      }
+      ${
+        clipState.lastOutput
+          ? `<p style="margin-top:8px;color:var(--yx-good)">Exported: <code>${sanitizeText(clipState.lastOutput)}</code></p>`
+          : ''
+      }
+      ${
+        clipState.error
+          ? `<p class="yx-field-error" style="margin-top:8px" role="alert">${sanitizeText(clipState.error)}</p>`
+          : ''
+      }
+    </section>
+  `;
+
   if (st.assets.length === 0) {
     return `
       <div class="yx-view-stack">
         <header class="yx-page-header">
           <div>
             <h1 class="yx-page-title">Video &amp; Asset Studio</h1>
-            <p class="yx-page-sub">Production items queued from your scripts and videos.</p>
+            <p class="yx-page-sub">Local FFmpeg 9:16 Shorts clipper and production items queued from your scripts.</p>
           </div>
         </header>
+        ${clipperCardHtml}
         ${EmptyState({
           line: 'No studio assets queued yet.',
-          providerNote: 'Use Send to Studio from Scripts or configure a media provider in Settings.',
-          actionLabel: 'Open Settings',
-          actionId: 'go-settings'
+          providerNote: 'Use Send to Studio from Scripts to queue clips here.',
+          actionLabel: 'Open Scripts',
+          actionId: 'go-route',
+          payload: 'scripts'
         })}
       </div>
     `;
@@ -396,12 +493,14 @@ export function renderStudioView() {
       <header class="yx-page-header">
         <div>
           <h1 class="yx-page-title">Video &amp; Asset Studio</h1>
-          <p class="yx-page-sub">Manage queued clips and visual assets for your uploads.</p>
+          <p class="yx-page-sub">Local FFmpeg Shorts clipper and queued production assets.</p>
         </div>
         <div class="yx-header-meta">
           <div class="yx-seg-group" role="group" aria-label="Asset type filter">${filterPills}</div>
         </div>
       </header>
+
+      ${clipperCardHtml}
 
       <section aria-label="Asset Cards" class="yx-grid-3">
         ${filtered
@@ -865,18 +964,22 @@ export function renderBookmarksView() {
  */
 export function renderChangeHistoryView() {
   const hi = RemainingState.history;
-  if (hi.items.length === 0) {
+  const persistentMeta = Array.isArray(hi.persistentMeta) ? hi.persistentMeta : [];
+  const packagingDiffs = Array.isArray(hi.packagingDiffs) ? hi.packagingDiffs : [];
+  const hasAny = hi.items.length > 0 || persistentMeta.length > 0 || packagingDiffs.length > 0;
+
+  if (!hasAny) {
     return `
       <div class="yx-view-stack">
         <header class="yx-page-header">
           <div>
-            <h1 class="yx-page-title">Change History</h1>
-            <p class="yx-page-sub">Before and after audit log for title, description, and tag edits.</p>
+            <h1 class="yx-page-title">Change History &amp; Packaging Diffs</h1>
+            <p class="yx-page-sub">Persistent SQLite rollback snapshots and automatically detected title/thumbnail changes.</p>
           </div>
         </header>
         ${EmptyState({
-          line: 'No metadata edits recorded yet.',
-          providerNote: 'Edit a title, description, or tags in Video SEO to log before and after changes.',
+          line: 'No metadata edits or packaging changes recorded yet.',
+          providerNote: 'Edit metadata in Video SEO or run a VPH & Packaging Snapshot in Settings.',
           actionLabel: 'Open Video SEO',
           actionId: 'go-route',
           payload: 'video-seo'
@@ -884,6 +987,75 @@ export function renderChangeHistoryView() {
       </div>
     `;
   }
+
+  const persistentMetaHtml =
+    persistentMeta.length > 0
+      ? `
+        <section aria-label="Live Push & Rollback Snapshots">
+          <div class="yx-section-head">
+            <h2 class="yx-section-title">Live YouTube Edits &amp; 1-Click Rollback</h2>
+            <span class="yx-text-muted">Saved in SQLite before every live push</span>
+          </div>
+          <div class="yx-grid-2" style="gap:12px">
+            ${persistentMeta
+              .map((entry) =>
+                Card({
+                  id: `meta-chg-${entry.id}`,
+                  eyebrow: `${entry.field} · ${new Date(entry.createdAt).toLocaleString()}`,
+                  verdict: { status: entry.pushedLive ? 'good' : 'info', text: entry.pushedLive ? 'Live Push' : 'Local' },
+                  title: entry.videoTitle || entry.videoId,
+                  bodyHtml: `
+                    <div class="yx-diff-box">
+                      <div class="yx-diff-before"><strong>Before:</strong> ${sanitizeText(entry.before?.title || '—')}</div>
+                      <div class="yx-diff-after"><strong>After:</strong> ${sanitizeText(entry.after?.title || '—')}</div>
+                    </div>
+                  `,
+                  primaryAction:
+                    entry.field !== 'Rollback'
+                      ? {
+                          label: 'Rollback to Before',
+                          actionId: 'history-rollback',
+                          payload: String(entry.id),
+                          variant: 'ghost'
+                        }
+                      : null
+                })
+              )
+              .join('')}
+          </div>
+        </section>
+      `
+      : '';
+
+  const packagingDiffsHtml =
+    packagingDiffs.length > 0
+      ? `
+        <section aria-label="Detected Packaging Changes">
+          <div class="yx-section-head">
+            <h2 class="yx-section-title">Detected Packaging History (Own &amp; Competitors)</h2>
+            <span class="yx-text-muted">Captured automatically by VPH snapshots</span>
+          </div>
+          <div class="yx-grid-2" style="gap:12px">
+            ${packagingDiffs
+              .map((chg) =>
+                Card({
+                  id: `pkg-chg-${chg.id}`,
+                  eyebrow: `${chg.scope.toUpperCase()} · ${chg.field.toUpperCase()} · ${new Date(chg.detectedAt).toLocaleString()}`,
+                  verdict: { status: 'fix', text: `${Number(chg.viewsAtChange || 0).toLocaleString('en-US')} views` },
+                  title: chg.videoId,
+                  bodyHtml: `
+                    <div class="yx-diff-box">
+                      <div class="yx-diff-before"><strong>Old:</strong> ${sanitizeText(chg.oldValue)}</div>
+                      <div class="yx-diff-after"><strong>New:</strong> ${sanitizeText(chg.newValue)}</div>
+                    </div>
+                  `
+                })
+              )
+              .join('')}
+          </div>
+        </section>
+      `
+      : '';
 
   const types = ['All', 'Title', 'Description', 'Tags'];
   const filtered = hi.items.filter((i) => hi.type === 'All' || i.field === hi.type);
@@ -907,15 +1079,22 @@ export function renderChangeHistoryView() {
     <div class="yx-view-stack">
       <header class="yx-page-header">
         <div>
-          <h1 class="yx-page-title">Change History</h1>
-          <p class="yx-page-sub">Before and after audit log for title, description, and tag edits.</p>
+          <h1 class="yx-page-title">Change History &amp; Packaging Diffs</h1>
+          <p class="yx-page-sub">Persistent SQLite rollback snapshots, local edits, and detected title/thumbnail swaps.</p>
         </div>
         <div class="yx-header-meta">
           <div class="yx-seg-group" role="group" aria-label="Change field filter">${filterPills}</div>
         </div>
       </header>
 
-      <section aria-label="Change History Cards" class="yx-grid-3">
+      ${persistentMetaHtml}
+      ${packagingDiffsHtml}
+
+      ${
+        filtered.length > 0
+          ? `<section aria-label="Change History Cards" class="yx-grid-3">`
+          : `<section aria-label="Change History Cards" style="display:none">`
+      }
         ${filtered
           .map((item) =>
             Card({

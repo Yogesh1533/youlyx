@@ -7,7 +7,7 @@ import {
   VerdictBadge,
   VideoThumbnail
 } from '../components/ui.js';
-import { fetchProviderStatus } from '../providers/index.js';
+import { ProviderState, fetchProviderStatus } from '../providers/index.js';
 import { AnalyticsAdapter, safeLocale } from '../providers/live-adapters.js';
 import { renderVideoInspectPanel } from './analytics.js';
 import { sanitizeText } from '../utils/sanitize.js';
@@ -339,6 +339,15 @@ export function renderVideoSeoView() {
                 data-action="seo-auto-optimize"
               >
                 Auto-Fix Missing Checks
+              </button>
+              <button
+                type="button"
+                class="yx-btn-ghost"
+                data-action="seo-push-live"
+                data-payload="${sanitizeText(video.id)}"
+                title="Requires opt-in Write Mode in Settings; saves before-state to Change History for 1-click rollback"
+              >
+                ${ProviderState.settingsConfig?.writeMode?.enabled ? 'Push Live to YouTube' : 'Push Live (Enable in Settings)'}
               </button>
             </div>
           </form>

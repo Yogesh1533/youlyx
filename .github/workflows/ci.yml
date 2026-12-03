@@ -29,6 +29,8 @@ jobs:
           node --check server/youtube-live.mjs
           node --check server/transcripts.mjs
           node --check server/mcp.mjs
+          node --check server/media.mjs
+          node --check bin/youlyx.mjs
           node --check scripts/dev.mjs
 
       - name: Run test suite

@@ -15,6 +15,17 @@ import {
   saveLlmSettings,
   regenerateExtensionToken,
   runSnapshotBatch,
+  setWriteMode,
+  pushVideoMetadataLive,
+  rollbackVideoMetadata,
+  fetchPersistentChangeHistory,
+  fetchCoachHistory,
+  sendCoachMessage,
+  clearCoachThread,
+  generateThumbnailImage,
+  exportNichePack,
+  importNichePack,
+  runLocalShortsClip,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -46,8 +57,9 @@ import {
 import { renderKeywordsView } from './views/keywords.js';
 import { renderOutliersView, renderTrendingView } from './views/outliers.js';
 import { renderDailyIdeasView } from './views/ideas.js';
+import { CoachViewState, renderAiCoachView } from './views/coach.js';
 import { renderCompetitorsView, renderSimilarChannelsView } from './views/competitors.js';
-import { renderTitlesView, renderThumbnailsView } from './views/studio-core.js';
+import { ThumbnailLabState, renderTitlesView, renderThumbnailsView } from './views/studio-core.js';
 import {
   VideoSeoAdapter,
   CommentsInboxAdapter,
@@ -702,6 +714,36 @@ function renderSettingsView() {
               `
               : ''
           }
+
+          <div class="yx-card">
+            <div class="yx-card-top">
+              <span class="yx-eyebrow">WRITE MODE &amp; COMMUNITY NICHE PACKS</span>
+              ${VerdictBadge({
+                status: cfg.writeMode?.enabled ? 'fix' : 'good',
+                text: cfg.writeMode?.enabled ? 'Write Mode On' : 'Read-Only Safe'
+              })}
+            </div>
+            <p class="yx-page-sub" style="margin:8px 0 12px">
+              Enable Write Mode to push Video SEO updates live with automatic SQLite rollback snapshots. Share or import Niche Packs as JSON.
+            </p>
+            <div class="yx-row-actions" style="flex-wrap:wrap;gap:8px">
+              <button
+                type="button"
+                class="yx-btn-ghost yx-btn-sm"
+                data-action="toggle-write-mode"
+                data-payload="${cfg.writeMode?.enabled ? 'off' : 'on'}"
+              >
+                ${cfg.writeMode?.enabled ? 'Switch to Read-Only' : 'Enable Write Mode'}
+              </button>
+              <button type="button" class="yx-btn-ghost yx-btn-sm" data-action="niche-pack-export">
+                Export Niche Pack (.json)
+              </button>
+              <label class="yx-btn-ghost yx-btn-sm" style="cursor:pointer;display:inline-flex;align-items:center">
+                Import Niche Pack
+                <input type="file" id="yx-niche-pack-file" accept="application/json,.json" hidden />
+              </label>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -753,6 +795,10 @@ function renderCanvas() {
   }
   if (routeId === 'ideas') {
     canvas.innerHTML = renderDailyIdeasView();
+    return;
+  }
+  if (routeId === 'ai-coach') {
+    canvas.innerHTML = renderAiCoachView();
     return;
   }
   if (routeId === 'competitors') {
@@ -886,8 +932,19 @@ async function loadDataForRoute(routeId, { force = false } = {}) {
         if (AppState.currentRouteId === 'transcripts') renderCanvas();
       }
     });
+  } else if (routeId === 'ai-coach') {
+    const res = await fetchCoachHistory();
+    CoachViewState.messages = Array.isArray(res.messages) ? res.messages : [];
+    CoachViewState.loaded = true;
+    if (AppState.currentRouteId === 'ai-coach') renderCanvas();
+  } else if (routeId === 'change-history') {
+    await hydrateRemainingFromLive({ force });
+    const hist = await fetchPersistentChangeHistory();
+    RemainingState.history.persistentMeta = Array.isArray(hist.metadataChanges) ? hist.metadataChanges : [];
+    RemainingState.history.packagingDiffs = Array.isArray(hist.packagingChanges) ? hist.packagingChanges : [];
+    if (AppState.currentRouteId === 'change-history') renderCanvas();
   } else if (
-    ['scripts', 'studio', 'ab-tests', 'bookmarks', 'change-history'].includes(routeId)
+    ['scripts', 'studio', 'ab-tests', 'bookmarks'].includes(routeId)
   ) {
     await hydrateRemainingFromLive({ force });
     if (AppState.currentRouteId === routeId) renderCanvas();
@@ -1285,6 +1342,73 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === 'yx-coach-form') {
+      e.preventDefault();
+      const input = document.getElementById('yx-coach-input');
+      const msg = input ? input.value.trim() : '';
+      if (!msg) return;
+      CoachViewState.sending = true;
+      CoachViewState.error = '';
+      renderCanvas();
+      const res = await sendCoachMessage(msg);
+      CoachViewState.sending = false;
+      if (res.ok && Array.isArray(res.messages)) {
+        CoachViewState.messages = res.messages;
+      } else {
+        CoachViewState.error = res.error || 'AI Coach request failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (e.target.id === 'yx-thumb-gen-form') {
+      e.preventDefault();
+      const prompt = document.getElementById('yx-thumb-gen-prompt')?.value?.trim() || '';
+      if (!prompt) return;
+      ThumbnailLabState.genPrompt = prompt;
+      ThumbnailLabState.genLoading = true;
+      ThumbnailLabState.genError = '';
+      renderCanvas();
+      const res = await generateThumbnailImage(prompt);
+      ThumbnailLabState.genLoading = false;
+      if (res.ok && res.imageDataUrl) {
+        ThumbnailLabState.genImageUrl = res.imageDataUrl;
+        ThumbnailLabState.uploadedDataUrl = '';
+        showToast(`Generated thumbnail via ${res.model || res.provider}`);
+      } else {
+        ThumbnailLabState.genError = res.error || 'Image generation failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (e.target.id === 'yx-clipper-form') {
+      e.preventDefault();
+      RemainingState.clipper = {
+        ...(RemainingState.clipper || {}),
+        inputPath: document.getElementById('yx-clip-input')?.value?.trim() || '',
+        outputName: document.getElementById('yx-clip-name')?.value?.trim() || 'youlyx-short',
+        startSec: Number(document.getElementById('yx-clip-start')?.value || 0),
+        durationSec: Number(document.getElementById('yx-clip-duration')?.value || 30),
+        cropMode: document.getElementById('yx-clip-crop')?.value || 'center',
+        running: true,
+        error: '',
+        lastOutput: ''
+      };
+      renderCanvas();
+      const res = await runLocalShortsClip({ ...RemainingState.clipper, dryRun: false });
+      RemainingState.clipper.running = false;
+      if (res.ok) {
+        RemainingState.clipper.lastOutput = res.outputPath || '';
+        RemainingState.clipper.commandPreview = res.commandPreview || '';
+        showToast('Exported 9:16 Short locally');
+      } else {
+        RemainingState.clipper.error = res.error || 'Clip export failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
     if (e.target.id === 'yx-settings-llm-form') {
       e.preventDefault();
       const baseUrl = document.getElementById('yx-llm-base-url')?.value?.trim() || '';
@@ -1392,6 +1516,31 @@ function bindEvents() {
       renderCanvas();
       return;
     }
+    if (e.target.id === 'yx-thumb-lab-file' && e.target.files?.[0]) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        ThumbnailLabState.uploadedDataUrl = String(reader.result || '');
+        renderCanvas();
+      };
+      reader.readAsDataURL(e.target.files[0]);
+      return;
+    }
+    if (e.target.id === 'yx-niche-pack-file' && e.target.files?.[0]) {
+      try {
+        const text = await e.target.files[0].text();
+        const parsed = JSON.parse(text);
+        const res = await importNichePack(parsed);
+        renderCanvas();
+        showToast(
+          res.ok
+            ? `Imported pack: ${res.keywordsImported} keywords, ${res.competitorsAdded} competitors`
+            : res.error || 'Import failed'
+        );
+      } catch {
+        showToast('Invalid Niche Pack JSON file');
+      }
+      return;
+    }
     if (action === 'chapters-select-video') {
       RemainingState.chapters.videoId = e.target.value;
       renderCanvas();
@@ -1429,6 +1578,10 @@ function bindEvents() {
       const idx = Number(e.target.getAttribute('data-chapter-title'));
       const rows = RemainingState.chapters.byVideo[RemainingState.chapters.videoId] || [];
       if (rows[idx]) rows[idx].title = e.target.value;
+      return;
+    }
+    if (e.target.id === 'yx-thumb-lab-title') {
+      ThumbnailLabState.draftTitle = e.target.value;
       return;
     }
     if (e.target.id === 'yx-tr-search') {
@@ -1839,6 +1992,126 @@ function bindEvents() {
         navigator.clipboard?.writeText(jsonStr).catch(() => {});
         showToast('MCP config JSON copied — paste into Claude Desktop / Cursor / Gemini CLI');
       }
+      return;
+    }
+
+    if (action === 'toggle-write-mode' && payload) {
+      const enabled = payload === 'on';
+      const res = await setWriteMode(enabled);
+      renderCanvas();
+      showToast(res.ok ? (enabled ? 'Write Mode enabled (rollback snapshots active)' : 'Switched back to Read-Only mode') : 'Failed to toggle Write Mode');
+      return;
+    }
+
+    if (action === 'niche-pack-export') {
+      const res = await exportNichePack();
+      if (!res.ok || !res.pack) {
+        showToast(res.error || 'Connect a channel first');
+        return;
+      }
+      try {
+        const blob = new Blob([JSON.stringify(res.pack, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${(res.pack.profile?.nicheContext || 'youlyx').replace(/[^a-z0-9]+/gi, '-').toLowerCase().slice(0, 32)}.youlyx-pack.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('Exported shareable Niche Pack (.json)');
+      } catch {
+        navigator.clipboard?.writeText(JSON.stringify(res.pack, null, 2)).catch(() => {});
+        showToast('Copied Niche Pack JSON');
+      }
+      return;
+    }
+
+    if (action === 'seo-push-live' && payload) {
+      const cur = VideoSeoAdapter.getCurrentVideo();
+      if (!cur) return;
+      const title = document.getElementById('yx-seo-title')?.value ?? cur.title;
+      const description = document.getElementById('yx-seo-desc')?.value ?? cur.description;
+      const res = await pushVideoMetadataLive({
+        videoId: payload,
+        title,
+        description,
+        tags: cur.tags || [],
+        field: 'Metadata'
+      });
+      if (res.ok) {
+        showToast('Pushed live to YouTube (before-state saved in Change History)');
+      } else {
+        showToast(res.error || 'Enable Write Mode in Settings to push live');
+      }
+      return;
+    }
+
+    if (action === 'history-rollback' && payload) {
+      const res = await rollbackVideoMetadata(Number(payload));
+      if (res.ok) {
+        const hist = await fetchPersistentChangeHistory();
+        RemainingState.history.persistentMeta = hist.metadataChanges || [];
+        renderCanvas();
+        showToast('Rolled back metadata on YouTube');
+      } else {
+        showToast(res.error || 'Enable Write Mode in Settings to rollback');
+      }
+      return;
+    }
+
+    if (action === 'coach-quick-prompt' && payload) {
+      CoachViewState.sending = true;
+      CoachViewState.error = '';
+      renderCanvas();
+      const res = await sendCoachMessage(payload);
+      CoachViewState.sending = false;
+      if (res.ok && Array.isArray(res.messages)) {
+        CoachViewState.messages = res.messages;
+      } else {
+        CoachViewState.error = res.error || 'AI Coach request failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'coach-clear') {
+      await clearCoachThread();
+      CoachViewState.messages = [];
+      CoachViewState.error = '';
+      renderCanvas();
+      showToast('Coach thread cleared');
+      return;
+    }
+
+    if (action === 'thumb-lab-surface' && payload) {
+      ThumbnailLabState.surfaceTheme = payload === 'light' ? 'light' : 'dark';
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'thumb-lab-toggle' && payload) {
+      if (payload === 'grayscale') ThumbnailLabState.grayscale = !ThumbnailLabState.grayscale;
+      if (payload === 'squintBlur') ThumbnailLabState.squintBlur = !ThumbnailLabState.squintBlur;
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'clip-preview-cmd') {
+      RemainingState.clipper = {
+        ...(RemainingState.clipper || {}),
+        inputPath: document.getElementById('yx-clip-input')?.value?.trim() || 'input.mp4',
+        outputName: document.getElementById('yx-clip-name')?.value?.trim() || 'youlyx-short',
+        startSec: Number(document.getElementById('yx-clip-start')?.value || 0),
+        durationSec: Number(document.getElementById('yx-clip-duration')?.value || 30),
+        cropMode: document.getElementById('yx-clip-crop')?.value || 'center',
+        error: ''
+      };
+      const res = await runLocalShortsClip({ ...RemainingState.clipper, dryRun: true });
+      if (res.ok) {
+        RemainingState.clipper.commandPreview = res.commandPreview || '';
+        navigator.clipboard?.writeText(res.commandPreview || '').catch(() => {});
+        showToast('FFmpeg command built & copied');
+      }
+      renderCanvas();
       return;
     }
 

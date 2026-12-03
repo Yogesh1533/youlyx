@@ -185,4 +185,35 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
   const pkgHistJson = await pkgHistRes.json();
   assert.equal(pkgHistJson.ok, true);
   assert.ok(Array.isArray(pkgHistJson.changes));
+
+  // Phase 3: Write Mode defaults to Read-Only (403 on write routes) and toggles cleanly
+  const blockedWrite = await fetch(`${baseUrl}/api/youtube/video/update`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ videoId: 'abc123', title: 'Attempt' })
+  });
+  assert.equal(blockedWrite.status, 403);
+
+  const toggleOn = await fetch(`${baseUrl}/api/settings/write-mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ enabled: true })
+  });
+  assert.equal(toggleOn.status, 200);
+  assert.equal((await toggleOn.json()).enabled, true);
+
+  // Phase 3: Media dry-run FFmpeg command builder + Change History + Coach History
+  const clipRes = await fetch(`${baseUrl}/api/media/clip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ inputPath: 'demo.mp4', startSec: 10, durationSec: 25, dryRun: true })
+  });
+  assert.equal(clipRes.status, 200);
+  const clipJson = await clipRes.json();
+  assert.ok(clipJson.commandPreview.includes('crop=1080:1920'));
+
+  const chHistRes = await fetch(`${baseUrl}/api/change-history`);
+  assert.equal(chHistRes.status, 200);
+  const coachHistRes = await fetch(`${baseUrl}/api/coach/history`);
+  assert.equal(coachHistRes.status, 200);
 });

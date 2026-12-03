@@ -72,6 +72,150 @@ export async function runSnapshotBatch(channelId = '') {
   }
 }
 
+export async function setWriteMode(enabled) {
+  try {
+    const res = await fetch('/api/settings/write-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: Boolean(enabled) })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) await fetchSettingsConfig();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function pushVideoMetadataLive(payload = {}) {
+  try {
+    const res = await fetch('/api/youtube/video/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function rollbackVideoMetadata(changeId) {
+  try {
+    const res = await fetch('/api/youtube/video/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ changeId })
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function fetchPersistentChangeHistory() {
+  try {
+    const res = await fetch('/api/change-history');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch {
+    return { ok: false, metadataChanges: [], packagingChanges: [] };
+  }
+}
+
+export async function fetchCoachHistory() {
+  try {
+    const res = await fetch('/api/coach/history');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch {
+    return { ok: false, messages: [] };
+  }
+}
+
+export async function sendCoachMessage(message) {
+  try {
+    const res = await fetch('/api/coach/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message })
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function clearCoachThread() {
+  try {
+    const res = await fetch('/api/coach/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    return await res.json();
+  } catch {
+    return { ok: false, messages: [] };
+  }
+}
+
+export async function generateThumbnailImage(prompt) {
+  try {
+    const res = await fetch('/api/image/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt })
+    });
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function exportNichePack() {
+  try {
+    const res = await fetch('/api/niche-pack/export');
+    return await res.json();
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function importNichePack(pack) {
+  try {
+    const res = await fetch('/api/niche-pack/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pack })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function runLocalShortsClip(payload = {}) {
+  try {
+    const res = await fetch('/api/media/clip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await res.json();
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
 export async function fetchProviderStatus() {
   try {
     const res = await fetch('/api/providers/status');

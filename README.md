@@ -12,6 +12,9 @@
 - **Built-In Free MCP Server (`youlyx-mcp`):** Connect Claude Desktop, Cursor, Windsurf, or Gemini CLI directly to your local Youlyx analytics, retention drop-off diagnostics, outliers, real transcripts, packaging history, and comment questions—at `$0/mo`.
 - **Real Transcripts & Retention Drop-Off Diagnostics:** Fetches timestamped YouTube captions (cached in SQLite) and correlates them with YouTube Analytics `audienceWatchRatio` retention curves to pinpoint the exact spoken lines causing viewer exits.
 - **Background VPH & Packaging History:** Batched snapshots (`1 quota unit / 50 videos`) compute true Views Per Hour (VPH) and automatically detect own & competitor title/thumbnail changes.
+- **Multi-Turn Channel-Grounded AI Coach:** Persistent SQLite chat threads grounded in your real analytics, Studio Sync CTR, top outliers, and mined comment questions.
+- **Local Thumbnail Packaging Lab & BYO Image Gen:** Offline 3-size YouTube feed preview (Desktop Home, Mobile Feed, 168×94 Sidebar) with Dark/Light YouTube surfaces, Grayscale Contrast, Squint Blur (4px), plus optional Imagen / OpenAI / local Flux image generation.
+- **Opt-In Write Mode + 1-Click Rollback & Local FFmpeg Shorts Clipper:** Safe Read-Only default; opt in via Settings to push Video SEO updates live with automatic SQLite rollback snapshots, export/import shareable **Community Niche Packs (`.youlyx-pack.json`)**, and clip 9:16 vertical Shorts locally via FFmpeg.
 
 ## Quick Start (Local)
 
