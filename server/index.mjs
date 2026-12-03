@@ -39,6 +39,11 @@ import {
   discoverHiddenOutliers
 } from './discovery.mjs';
 import {
+  expandKeywordsZeroQuota,
+  fetchYouTubeTrendSeasonality,
+  checkChannelSearchRank
+} from './keywords-intel.mjs';
+import {
   CACHE_TTL_MS,
   GLOBAL_DAILY_QUOTA_BUDGET,
   SEARCH_LIST_DAILY_CAP,
@@ -104,7 +109,9 @@ import {
   recordThumbnailFingerprint,
   listThumbnailArchive,
   saveDiscoveredOutliers,
-  listDiscoveredOutliers
+  listDiscoveredOutliers,
+  recordKeywordRank,
+  listKeywordRankHistory
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2112,6 +2119,71 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, Number(err?.status || 500), {
         ok: false,
         error: String(err?.message || 'Hidden outlier discovery failed.')
+      });
+    }
+  }
+
+  // 2t. Zero-Quota Recursive Long-Tail Keyword Expansion + YouTube Search Seasonality (0 API units!)
+  if (req.method === 'POST' && url.pathname === '/api/keywords/expand') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const query = String(body.query || '').trim();
+    const mode = body.mode === 'deep' ? 'deep' : 'modifiers';
+    if (!query) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a seed keyword to expand.' });
+    }
+    const activeCh = getChannel(getSelectedChannelId());
+    const [expanded, seasonality] = await Promise.all([
+      expandKeywordsZeroQuota(query, { mode }),
+      fetchYouTubeTrendSeasonality(query, { geo: activeCh?.regionCode || '' })
+    ]);
+    return sendJson(res, 200, {
+      ok: true,
+      ...expanded,
+      seasonality
+    });
+  }
+
+  // 2u. Channel Search Rank Tracker (Where your videos rank #1-#25 for saved keywords)
+  if (req.method === 'GET' && url.pathname === '/api/keywords/ranks') {
+    const channelId = getSelectedChannelId();
+    return sendJson(res, 200, {
+      ok: true,
+      channelId,
+      ranks: channelId ? listKeywordRankHistory(channelId, 50) : []
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/keywords/rank-check') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const keyword = String(body.keyword || '').trim();
+    const activeCtx = await resolveActiveChannelContext(url);
+    const apiKey = String(process.env.YOULYX_YOUTUBE_API_KEY || '').trim();
+    if (!activeCtx.channelId) {
+      return sendJson(res, 400, { ok: false, error: 'Connect a channel first to track search rank.' });
+    }
+    if (!keyword) {
+      return sendJson(res, 400, { ok: false, error: 'Enter a keyword to check rank.' });
+    }
+    try {
+      assertQuotaAvailable(100, { isSearchList: true });
+      const recorder = makeQuotaRecorder(activeCtx.channelId);
+      const checked = await checkChannelSearchRank({
+        keyword,
+        channelId: activeCtx.channelId,
+        accessToken: activeCtx.token || '',
+        apiKey,
+        recordQuota: recorder
+      });
+      const recorded = recordKeywordRank(activeCtx.channelId, checked);
+      return sendJson(res, 200, {
+        ok: true,
+        result: recorded,
+        ranks: listKeywordRankHistory(activeCtx.channelId, 50)
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Search rank check failed.')
       });
     }
   }

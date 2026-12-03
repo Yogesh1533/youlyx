@@ -32,6 +32,7 @@ jobs:
           node --check server/media.mjs
           node --check server/analytics-insights.mjs
           node --check server/discovery.mjs
+          node --check server/keywords-intel.mjs
           node --check bin/youlyx.mjs
           node --check scripts/dev.mjs
 

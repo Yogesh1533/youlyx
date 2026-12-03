@@ -30,6 +30,9 @@ import {
   syncCompetitorsRss,
   fetchDiscoveredOutliers,
   discoverHiddenOutliersLive,
+  expandKeywordsZeroQuotaLive,
+  fetchKeywordRanks,
+  checkKeywordRankLive,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -58,7 +61,7 @@ import {
   renderSubscribersView,
   renderEarningsView
 } from './views/analytics.js';
-import { renderKeywordsView } from './views/keywords.js';
+import { KeywordIntelState, renderKeywordsView } from './views/keywords.js';
 import { HiddenDiscoveryState, renderOutliersView, renderTrendingView } from './views/outliers.js';
 import { renderDailyIdeasView } from './views/ideas.js';
 import { CoachViewState, renderAiCoachView } from './views/coach.js';
@@ -904,7 +907,13 @@ async function loadDataForRoute(routeId, { force = false } = {}) {
     await SimilarChannelsAdapter.fetchSimilarChannels({ force });
     if (AppState.currentRouteId === 'similar-channels') renderCanvas();
   } else if (routeId === 'keywords') {
-    await KeywordVolumeAdapter.fetchStoredKeywords({ force });
+    const [, rankRes] = await Promise.all([
+      KeywordVolumeAdapter.fetchStoredKeywords({ force }),
+      fetchKeywordRanks()
+    ]);
+    if (rankRes?.ok && Array.isArray(rankRes.ranks)) {
+      KeywordIntelState.ranks = rankRes.ranks;
+    }
     if (AppState.currentRouteId === 'keywords') renderCanvas();
   } else if (routeId === 'ideas') {
     await DailyIdeasAdapter.fetchIdeas({ force });
@@ -1858,6 +1867,64 @@ function bindEvents() {
         regionCode: payload,
         force: true
       });
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'kw-expand-zero-quota') {
+      const input = document.getElementById('yx-keywords-input');
+      const q = (input ? input.value.trim() : KeywordVolumeAdapter.currentQuery).trim();
+      if (!q) {
+        KeywordVolumeAdapter.error = 'Enter a seed keyword first.';
+        renderCanvas();
+        return;
+      }
+      KeywordVolumeAdapter.currentQuery = q;
+      KeywordVolumeAdapter.error = '';
+      KeywordIntelState.expanding = true;
+      KeywordIntelState.intentFilter = 'All';
+      renderCanvas();
+      const res = await expandKeywordsZeroQuotaLive(q, payload === 'deep' ? 'deep' : 'modifiers');
+      KeywordIntelState.expanding = false;
+      if (res.ok) {
+        KeywordIntelState.expansion = res;
+        showToast(`Expanded ${res.totalFound} long-tail keywords (0 API quota used)`);
+      } else {
+        KeywordVolumeAdapter.error = res.error || 'Expansion failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'kw-intent-filter' && payload) {
+      KeywordIntelState.intentFilter = payload;
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'kw-check-rank') {
+      const input = document.getElementById('yx-keywords-input');
+      const q = (input ? input.value.trim() : KeywordVolumeAdapter.currentQuery).trim();
+      if (!q) {
+        KeywordIntelState.rankError = 'Enter a keyword above to check your channel rank.';
+        renderCanvas();
+        return;
+      }
+      KeywordIntelState.checkingRank = true;
+      KeywordIntelState.rankError = '';
+      renderCanvas();
+      const res = await checkKeywordRankLive(q);
+      KeywordIntelState.checkingRank = false;
+      if (res.ok) {
+        KeywordIntelState.ranks = Array.isArray(res.ranks) ? res.ranks : KeywordIntelState.ranks;
+        showToast(
+          res.result?.rank
+            ? `Your channel ranks #${res.result.rank} for "${q}"`
+            : `Not in Top 25 yet for "${q}"`
+        );
+      } else {
+        KeywordIntelState.rankError = res.error || 'Rank check failed.';
+      }
       renderCanvas();
       return;
     }

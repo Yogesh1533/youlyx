@@ -344,6 +344,16 @@ db.exec(`
     discovered_at TEXT NOT NULL,
     PRIMARY KEY (channel_id, video_id)
   );
+
+  CREATE TABLE IF NOT EXISTS keyword_rank_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    keyword TEXT NOT NULL,
+    rank INTEGER,
+    video_id TEXT NOT NULL DEFAULT '',
+    video_title TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL
+  );
 `);
 
 export function currentUtcDay() {
@@ -2138,4 +2148,92 @@ export function listDiscoveredOutliers(channelId = '__discover__', limit = 20) {
     baselineSource: r.baseline_source,
     discoveredAt: r.discovered_at
   }));
+}
+
+// 21. SEARCH RANK TRACKER HISTORY (per channel, per keyword)
+export function recordKeywordRank(
+  channelId,
+  { keyword, rank = null, videoId = '', videoTitle = '', checkedAt = new Date().toISOString() } = {}
+) {
+  if (!channelId || !keyword) return null;
+  const cleanKw = String(keyword).trim();
+  const prev = db
+    .prepare(
+      `SELECT rank FROM keyword_rank_history
+       WHERE channel_id = ? AND lower(keyword) = lower(?)
+       ORDER BY id DESC
+       LIMIT 1`
+    )
+    .get(String(channelId), cleanKw);
+
+  const numericRank = rank !== null && rank !== undefined && Number(rank) > 0 ? Math.floor(Number(rank)) : null;
+  const info = db
+    .prepare(
+      `INSERT INTO keyword_rank_history (channel_id, keyword, rank, video_id, video_title, checked_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      String(channelId),
+      cleanKw,
+      numericRank,
+      String(videoId || ''),
+      String(videoTitle || ''),
+      String(checkedAt)
+    );
+
+  const prevRank = prev && prev.rank !== null ? Number(prev.rank) : null;
+  const delta = prevRank !== null && numericRank !== null ? prevRank - numericRank : null;
+
+  return {
+    id: Number(info.lastInsertRowid),
+    channelId: String(channelId),
+    keyword: cleanKw,
+    rank: numericRank,
+    prevRank,
+    delta,
+    videoId: String(videoId || ''),
+    videoTitle: String(videoTitle || ''),
+    checkedAt: String(checkedAt)
+  };
+}
+
+export function listKeywordRankHistory(channelId, limit = 50) {
+  if (!channelId) return [];
+  const rows = db
+    .prepare(
+      `SELECT * FROM keyword_rank_history
+       WHERE channel_id = ?
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(String(channelId), Math.max(1, Math.min(200, Number(limit) || 50)));
+
+  // Compute latest per keyword with delta vs previous check
+  const byKw = new Map();
+  for (const r of rows) {
+    const key = r.keyword.toLowerCase();
+    if (!byKw.has(key)) byKw.set(key, []);
+    byKw.get(key).push(r);
+  }
+
+  const latest = [];
+  for (const list of byKw.values()) {
+    const curr = list[0];
+    const prev = list[1] || null;
+    const currRank = curr.rank !== null ? Number(curr.rank) : null;
+    const prevRank = prev && prev.rank !== null ? Number(prev.rank) : null;
+    const delta = currRank !== null && prevRank !== null ? prevRank - currRank : null;
+    latest.push({
+      id: curr.id,
+      keyword: curr.keyword,
+      rank: currRank,
+      prevRank,
+      delta,
+      videoId: curr.video_id,
+      videoTitle: curr.video_title,
+      checkedAt: curr.checked_at,
+      checksCount: list.length
+    });
+  }
+  return latest;
 }

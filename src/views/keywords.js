@@ -13,11 +13,22 @@ import { sanitizeText } from '../utils/sanitize.js';
 const FORMULA_TOOLTIP =
   'Opportunity score (0-100, estimate) = 55% demand proxy (YouTube autocomplete suggestion rank & count) + 45% inverse competition (log-scaled median views & median channel subscribers of top 10 search.list videos).';
 
+export const KeywordIntelState = {
+  expanding: false,
+  expansion: null,
+  intentFilter: 'All',
+  ranks: [],
+  checkingRank: false,
+  rankError: ''
+};
+
 export function renderKeywordsView() {
   const items = KeywordVolumeAdapter.items || [];
   const cur = KeywordVolumeAdapter.currentResult || items[0] || null;
   const remaining = KeywordVolumeAdapter.searchListRemaining ?? 50;
   const cap = KeywordVolumeAdapter.searchListCap ?? 50;
+  const exp = KeywordIntelState.expansion;
+  const ranks = Array.isArray(KeywordIntelState.ranks) ? KeywordIntelState.ranks : [];
 
   const cardsHtml = items
     .slice(0, 6)
@@ -123,10 +134,41 @@ export function renderKeywordsView() {
           <button type="submit" class="yx-btn-primary" ${KeywordVolumeAdapter.loading ? 'disabled' : ''}>
             ${KeywordVolumeAdapter.loading ? 'Analyzing...' : 'Analyze Keyword'}
           </button>
+          <button
+            type="button"
+            class="yx-btn-ghost"
+            data-action="kw-expand-zero-quota"
+            data-payload="modifiers"
+            ${KeywordIntelState.expanding ? 'disabled' : ''}
+          >
+            ${KeywordIntelState.expanding ? 'Expanding...' : 'Expand Long-Tail (0 Quota)'}
+          </button>
+          <button
+            type="button"
+            class="yx-btn-ghost"
+            data-action="kw-expand-zero-quota"
+            data-payload="deep"
+            ${KeywordIntelState.expanding ? 'disabled' : ''}
+          >
+            Deep A–Z (0 Quota)
+          </button>
+          <button
+            type="button"
+            class="yx-btn-ghost"
+            data-action="kw-check-rank"
+            ${KeywordIntelState.checkingRank ? 'disabled' : ''}
+          >
+            ${KeywordIntelState.checkingRank ? 'Checking...' : 'Check My Rank'}
+          </button>
         </form>
         ${
           KeywordVolumeAdapter.error
             ? `<p class="yx-field-error" role="alert">${sanitizeText(KeywordVolumeAdapter.error)}</p>`
+            : ''
+        }
+        ${
+          KeywordIntelState.rankError
+            ? `<p class="yx-field-error" role="alert">${sanitizeText(KeywordIntelState.rankError)}</p>`
             : ''
         }
         <div class="yx-status-legend">
@@ -136,6 +178,120 @@ export function renderKeywordsView() {
           <span class="yx-tooltip-chip" tabindex="0" title="${sanitizeText(FORMULA_TOOLTIP)}">Hover for formula ⓘ</span>
         </div>
       </section>
+
+      ${
+        exp && Array.isArray(exp.keywords) && exp.keywords.length > 0
+          ? (() => {
+              const intents = ['All', 'Tutorial', 'Comparison', 'Problem / Fix', 'Review / List', 'Discovery'];
+              const activeIntent = KeywordIntelState.intentFilter || 'All';
+              const filtered = exp.keywords.filter(
+                (k) => activeIntent === 'All' || k.intent === activeIntent
+              );
+              const season = exp.seasonality;
+              const seasonBadge = season?.available
+                ? VerdictBadge({
+                    status: season.verdictStatus,
+                    text: `12m Trend: ${season.verdictText} (${season.momentumPct >= 0 ? '+' : ''}${season.momentumPct}%)`
+                  })
+                : VerdictBadge({ status: 'info', text: '0 API Quota Used' });
+
+              return `
+                <section class="yx-card" aria-label="Zero-Quota Long-Tail Keyword Expansion">
+                  <div class="yx-card-top" style="flex-wrap:wrap;gap:8px">
+                    <div>
+                      <span class="yx-eyebrow">0-QUOTA LONG-TAIL EXPANSION · "${sanitizeText(exp.query)}"</span>
+                      <div class="yx-text-muted">${exp.totalFound} real viewer searches discovered${season?.available && season.peakLabel ? ` · Peak: ${sanitizeText(season.peakLabel)}` : ''}</div>
+                    </div>
+                    ${seasonBadge}
+                  </div>
+                  <div class="yx-seg-group" style="margin:12px 0;flex-wrap:wrap" role="group" aria-label="Intent filter">
+                    ${intents
+                      .map((intent) => {
+                        const cnt =
+                          intent === 'All'
+                            ? exp.keywords.length
+                            : (exp.clusters?.[intent] || []).length;
+                        return `
+                          <button
+                            type="button"
+                            class="yx-seg-btn ${activeIntent === intent ? 'is-active' : ''}"
+                            data-action="kw-intent-filter"
+                            data-payload="${sanitizeText(intent)}"
+                          >
+                            ${sanitizeText(intent)} (${cnt})
+                          </button>
+                        `;
+                      })
+                      .join('')}
+                  </div>
+                  ${DataTable({
+                    caption: 'Discovered Long-Tail YouTube Searches',
+                    columns: ['Search Query', 'Viewer Intent', 'Demand Signal', 'Action'],
+                    rowsHtml: filtered
+                      .slice(0, 25)
+                      .map(
+                        (k) => `
+                        <tr>
+                          <td><strong>${sanitizeText(k.keyword)}</strong></td>
+                          <td>${VerdictBadge({ status: k.intent === 'Tutorial' || k.intent === 'Problem / Fix' ? 'good' : 'fix', text: k.intent })}</td>
+                          <td><strong>${k.demandScore}/100</strong> <span class="yx-text-muted">(rank #${k.bestRank})</span></td>
+                          <td>
+                            <div class="yx-row-actions">
+                              <button type="button" class="yx-btn-ghost yx-btn-sm" data-action="keyword-to-title" data-payload="${sanitizeText(k.keyword)}">Titles</button>
+                            </div>
+                          </td>
+                        </tr>
+                      `
+                      )
+                      .join('')
+                  })}
+                </section>
+              `;
+            })()
+          : ''
+      }
+
+      ${
+        ranks.length > 0
+          ? `
+            <section class="yx-card" aria-label="Your Channel Search Rank Tracker">
+              <div class="yx-card-top">
+                <span class="yx-eyebrow">YOUR CHANNEL SEARCH RANK TRACKER (TOP 25)</span>
+                ${VerdictBadge({ status: 'good', text: `${ranks.length} Tracked` })}
+              </div>
+              ${DataTable({
+                caption: 'Channel Search Rankings',
+                columns: ['Keyword', 'Your Rank', 'Movement', 'Ranking Video'],
+                rowsHtml: ranks
+                  .slice(0, 15)
+                  .map((r) => {
+                    const rankBadge =
+                      r.rank !== null
+                        ? VerdictBadge({ status: r.rank <= 5 ? 'good' : r.rank <= 15 ? 'fix' : 'problem', text: `#${r.rank}` })
+                        : VerdictBadge({ status: 'problem', text: 'Outside Top 25' });
+                    const deltaText =
+                      r.delta === null
+                        ? 'First check'
+                        : r.delta > 0
+                          ? `+${r.delta} spots`
+                          : r.delta < 0
+                            ? `${r.delta} spots`
+                            : 'No change';
+                    return `
+                      <tr>
+                        <td><strong>${sanitizeText(r.keyword)}</strong></td>
+                        <td>${rankBadge}</td>
+                        <td><span class="yx-text-muted">${sanitizeText(deltaText)}</span></td>
+                        <td>${sanitizeText(r.videoTitle || '—')}</td>
+                      </tr>
+                    `;
+                  })
+                  .join('')
+              })}
+            </section>
+          `
+          : ''
+      }
 
       ${
         KeywordVolumeAdapter.loading

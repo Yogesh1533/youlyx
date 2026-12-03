@@ -19,9 +19,11 @@ import {
   listPackagingChanges,
   getStudioMetricsMap,
   listStudioCsvVideos,
-  listDiscoveredOutliers
+  listDiscoveredOutliers,
+  listKeywordRankHistory
 } from './db.mjs';
 import { fetchYouTubeSuggestions } from './youtube-live.mjs';
+import { expandKeywordsZeroQuota } from './keywords-intel.mjs';
 import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
 import {
   analyzeGrowthQuadrants,
@@ -100,6 +102,10 @@ export const MCP_TOOLS = [
         query: {
           type: 'string',
           description: 'Optional keyword to check live YouTube autocomplete suggestions (0 YouTube API quota units).'
+        },
+        expand: {
+          type: 'boolean',
+          description: 'If true with query, runs 0-quota recursive long-tail expansion clustered by viewer intent (Tutorial, Comparison, Problem/Fix, Review).'
         }
       },
       additionalProperties: false
@@ -314,23 +320,31 @@ export async function callMcpTool(name, args = {}) {
   if (name === 'get_keyword_opportunities') {
     const channelId = resolveChannelId(safeArgs.channelId);
     const saved = channelId ? listChannelKeywords(channelId) : [];
+    const rankHistory = channelId ? listKeywordRankHistory(channelId, 30) : [];
     const query = String(safeArgs.query || '').trim();
     let liveAutocomplete = null;
+    let longTailExpansion = null;
     if (query) {
-      const sug = await fetchYouTubeSuggestions(query);
-      const count = sug.suggestions.length;
-      const estScore = sug.available ? Math.max(25, Math.min(92, Math.round((count / 10) * 85))) : 50;
-      liveAutocomplete = {
-        query,
-        available: sug.available,
-        estimatedDemandScore: estScore,
-        suggestions: sug.suggestions
-      };
+      if (safeArgs.expand) {
+        longTailExpansion = await expandKeywordsZeroQuota(query, { mode: 'modifiers' });
+      } else {
+        const sug = await fetchYouTubeSuggestions(query);
+        const count = sug.suggestions.length;
+        const estScore = sug.available ? Math.max(25, Math.min(92, Math.round((count / 10) * 85))) : 50;
+        liveAutocomplete = {
+          query,
+          available: sug.available,
+          estimatedDemandScore: estScore,
+          suggestions: sug.suggestions
+        };
+      }
     }
     return toolJsonResult({
       channelId,
       savedKeywords: saved,
-      liveAutocomplete
+      rankHistory,
+      liveAutocomplete,
+      longTailExpansion
     });
   }
 

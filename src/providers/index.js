@@ -268,6 +268,44 @@ export async function discoverHiddenOutliersLive({ query, maxSubscribers = 10000
   }
 }
 
+export async function expandKeywordsZeroQuotaLive(query, mode = 'modifiers') {
+  try {
+    const res = await fetch('/api/keywords/expand', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, mode })
+    });
+    return await res.json();
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function fetchKeywordRanks() {
+  try {
+    const res = await fetch('/api/keywords/ranks');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch {
+    return { ok: false, ranks: [] };
+  }
+}
+
+export async function checkKeywordRankLive(keyword) {
+  try {
+    const res = await fetch('/api/keywords/rank-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keyword })
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
 export async function fetchProviderStatus() {
   try {
     const res = await fetch('/api/providers/status');

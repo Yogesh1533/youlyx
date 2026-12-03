@@ -259,4 +259,11 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
   const discListJson = await discListRes.json();
   assert.equal(discListJson.ok, true);
   assert.ok(Array.isArray(discListJson.items));
+
+  // Step 3: Keyword rank listing endpoint
+  const ranksRes = await fetch(`${baseUrl}/api/keywords/ranks`);
+  assert.equal(ranksRes.status, 200);
+  const ranksJson = await ranksRes.json();
+  assert.equal(ranksJson.ok, true);
+  assert.ok(Array.isArray(ranksJson.ranks));
 });
