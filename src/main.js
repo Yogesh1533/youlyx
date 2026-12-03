@@ -14,6 +14,7 @@ import {
   fetchSettingsConfig,
   saveLlmSettings,
   regenerateExtensionToken,
+  runSnapshotBatch,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -626,6 +627,25 @@ function renderSettingsView() {
               </button>
               <button type="button" class="yx-btn-ghost yx-btn-sm" data-action="ext-token-rotate">
                 Rotate Token
+              </button>
+            </div>
+          </div>
+
+          <div class="yx-card">
+            <div class="yx-card-top">
+              <span class="yx-eyebrow">LOCAL MCP SERVER &amp; VPH SNAPSHOTS</span>
+              ${VerdictBadge({ status: 'good', text: 'Free · 8 Tools' })}
+            </div>
+            <h2 class="yx-section-title" style="margin:6px 0">Connect Claude, Cursor &amp; Gemini CLI</h2>
+            <p class="yx-page-sub" style="margin-bottom:12px">
+              Expose analytics, retention drop-offs, outliers, transcripts, and Studio CTR locally via <code>youlyx-mcp</code>.
+            </p>
+            <div class="yx-row-actions" style="flex-wrap:wrap">
+              <button type="button" class="yx-btn-ghost yx-btn-sm" data-action="mcp-config-copy">
+                Copy MCP Config JSON
+              </button>
+              <button type="button" class="yx-btn-ghost yx-btn-sm" data-action="snapshots-run">
+                Run VPH &amp; Packaging Snapshot
               </button>
             </div>
           </div>
@@ -1810,6 +1830,28 @@ function bindEvents() {
       const res = await regenerateExtensionToken();
       renderCanvas();
       showToast(res.ok ? 'Extension token rotated — re-pair in Side Panel' : 'Failed to rotate token');
+      return;
+    }
+
+    if (action === 'mcp-config-copy') {
+      const jsonStr = ProviderState.settingsConfig?.mcp?.configJson || '';
+      if (jsonStr) {
+        navigator.clipboard?.writeText(jsonStr).catch(() => {});
+        showToast('MCP config JSON copied — paste into Claude Desktop / Cursor / Gemini CLI');
+      }
+      return;
+    }
+
+    if (action === 'snapshots-run') {
+      const res = await runSnapshotBatch();
+      renderCanvas();
+      if (res.ok) {
+        showToast(
+          `Snapshot complete: ${res.snapshotsRecorded} videos captured, ${res.changesDetected} packaging changes detected`
+        );
+      } else {
+        showToast(res.error || 'Connect a YouTube channel first');
+      }
       return;
     }
 

@@ -59,3 +59,10 @@
 .youlyx-ext-action:hover {
   border-color: #a5b4fc;
 }
+
+.youlyx-studio-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}

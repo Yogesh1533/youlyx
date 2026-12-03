@@ -30,13 +30,15 @@
   ],
   "host_permissions": [
     "https://www.youtube.com/*",
+    "https://studio.youtube.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
   "content_scripts": [
     {
       "matches": [
-        "https://www.youtube.com/*"
+        "https://www.youtube.com/*",
+        "https://studio.youtube.com/*"
       ],
       "js": [
         "content-script.js"

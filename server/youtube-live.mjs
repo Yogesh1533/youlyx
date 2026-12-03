@@ -1,4 +1,5 @@
 // Read-Only Live Mode YouTube Data & Analytics helpers (read-only scopes; search.list used ONLY by Keywords)
+import { fetchRealYouTubeTranscript } from './transcripts.mjs';
 
 export const READ_ONLY_SCOPES = [
   'https://www.googleapis.com/auth/youtube.readonly',
@@ -1435,12 +1436,48 @@ export async function fetchLiveChaptersPayload(accessToken, requestedVideoId, re
   };
 }
 
+export async function fetchVideosBatchStats(accessToken, videoIds = [], recordQuota) {
+  const cleanIds = Array.from(
+    new Set((Array.isArray(videoIds) ? videoIds : []).map((id) => String(id || '').trim()).filter(Boolean))
+  ).slice(0, 50);
+  if (cleanIds.length === 0) return [];
+
+  const vids = await ytJson(
+    `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails&id=${encodeURIComponent(cleanIds.join(','))}`,
+    accessToken,
+    'youtube.videos.list (snapshot batch)',
+    1,
+    recordQuota
+  );
+  return (vids?.items || []).map((v) => {
+    const dur = parseIsoDuration(v.contentDetails?.duration);
+    const thumbs = v.snippet?.thumbnails || {};
+    return {
+      id: v.id,
+      videoId: v.id,
+      title: v.snippet?.title || '',
+      thumbnailUrl:
+        thumbs.maxres?.url ||
+        thumbs.high?.url ||
+        thumbs.medium?.url ||
+        `https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`,
+      publishedAt: v.snippet?.publishedAt || '',
+      durationSeconds: dur.seconds,
+      viewsNum: Number(v.statistics?.viewCount ?? 0),
+      likesNum: Number(v.statistics?.likeCount ?? 0),
+      commentsNum: Number(v.statistics?.commentCount ?? 0)
+    };
+  });
+}
+
 export async function fetchLiveTranscriptsPayload(accessToken, requestedVideoId, recordQuota) {
   const channel = await fetchAuthenticatedChannel(accessToken, recordQuota);
   const videos = await fetchUploadsVideos(accessToken, channel.uploadsPlaylistId, recordQuota, 12);
   const target = videos.find((v) => v.id === requestedVideoId) || videos[0] || null;
 
   const byVideo = {};
+  const sourcesByVideo = {};
+
   for (const v of videos) {
     const lines = String(v.description || '')
       .split(/\r?\n/)
@@ -1459,6 +1496,16 @@ export async function fetchLiveTranscriptsPayload(accessToken, requestedVideoId,
     byVideo[v.id] = lines.length
       ? lines
       : [{ id: `tr-${v.id}-1`, time: '00:00', text: v.title, highlight: true }];
+    sourcesByVideo[v.id] = 'description-fallback';
+  }
+
+  // Fetch real timestamped captions for the selected video (cached in SQLite)
+  if (target?.id) {
+    const real = await fetchRealYouTubeTranscript(target.id);
+    if (real.ok && Array.isArray(real.segments) && real.segments.length > 0) {
+      byVideo[target.id] = real.segments;
+      sourcesByVideo[target.id] = real.source || 'youtube-captions';
+    }
   }
 
   return {
@@ -1468,9 +1515,11 @@ export async function fetchLiveTranscriptsPayload(accessToken, requestedVideoId,
       videoId: v.id,
       title: v.title,
       duration: v.duration,
-      thumbnailUrl: v.thumbnailUrl
+      thumbnailUrl: v.thumbnailUrl,
+      transcriptSource: sourcesByVideo[v.id] || 'description-fallback'
     })),
     selectedVideoId: target ? target.id : '',
+    sourcesByVideo,
     byVideo
   };
 }

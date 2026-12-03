@@ -60,6 +60,31 @@ async function queryLocalServer({ videoId = '', q = '', views = 0 } = {}) {
   }
 }
 
+async function postLocalServer(pathname, payload = {}) {
+  const cfg = await getExtConfig();
+  if (!cfg.token) {
+    return { ok: false, unpaired: true, error: 'Pair with your local Youlyx token in Side Panel.' };
+  }
+  try {
+    const res = await fetch(`${cfg.serverUrl}${pathname}`, {
+      method: 'POST',
+      credentials: 'omit',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Youlyx-Token': cfg.token
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      return { ok: false, authError: true, error: 'Invalid pairing token. Copy the current token from Youlyx Settings.' };
+    }
+    return { ok: res.ok && Boolean(data.ok), ...data };
+  } catch {
+    return { ok: false, offline: true, error: `Could not reach ${cfg.serverUrl}. Is Youlyx running?` };
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 });
@@ -130,6 +155,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         'bookmarks'
       ]);
       sendResponse({ ok: true, data: lastVideoAudit || null, bookmarks });
+      return;
+    }
+
+    if (message?.type === 'YOULYX_STUDIO_SYNC') {
+      const items = Array.isArray(message.payload?.items) ? message.payload.items : [];
+      const result = await postLocalServer('/api/ext/studio-sync', { items });
+      sendResponse(result);
+      return;
+    }
+
+    if (message?.type === 'YOULYX_TRACK_COMPETITOR') {
+      const handleOrUrl = String(message.payload?.handleOrUrl || '').trim();
+      const result = await postLocalServer('/api/ext/track-competitor', { handleOrUrl });
+      sendResponse(result);
       return;
     }
 

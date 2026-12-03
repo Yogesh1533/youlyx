@@ -95,6 +95,49 @@ export function renderVideoInspectPanel(inspected, videoMeta = null) {
           .join('')
       : `<p class="yx-text-muted">No per-video traffic source rows returned by API yet.</p>`;
 
+  const dropoff = inspected.dropoffAnalysis || null;
+  const dropoffList = Array.isArray(dropoff?.dropoffs) ? dropoff.dropoffs : [];
+  const dropoffHtml =
+    dropoffList.length > 0
+      ? `
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--yx-border)">
+          <div class="yx-card-top" style="margin-bottom:10px">
+            <span class="yx-eyebrow">RETENTION-TO-TRANSCRIPT DROP-OFF DIAGNOSTICS</span>
+            ${VerdictBadge({
+              status: (dropoff.hookRetention30s ?? 0) >= 65 ? 'good' : 'fix',
+              text:
+                dropoff.hookRetention30s !== null && dropoff.hookRetention30s !== undefined
+                  ? `30s Hook: ${dropoff.hookRetention30s}%`
+                  : 'Transcript Matched'
+            })}
+          </div>
+          <p class="yx-text-muted" style="margin-bottom:10px">${sanitizeText(dropoff.summary || '')}</p>
+          <div class="yx-grid-2" style="gap:10px">
+            ${dropoffList
+              .map(
+                (d) => `
+                <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--yx-border);background:var(--yx-elevated)">
+                  <div class="yx-card-top" style="margin-bottom:4px">
+                    <strong>${sanitizeText(d.windowLabel)} · ${sanitizeText(d.phase)}</strong>
+                    ${VerdictBadge({ status: d.severity || 'fix', text: `-${d.dropPct}%` })}
+                  </div>
+                  ${
+                    d.spokenExcerpt
+                      ? `<p style="margin:6px 0;font-style:italic;color:var(--yx-text)">"${sanitizeText(d.spokenExcerpt)}"</p>`
+                      : `<p class="yx-text-muted" style="margin:6px 0">No caption lines matched in this window.</p>`
+                  }
+                  <p class="yx-text-muted" style="margin:0">${sanitizeText(d.diagnosis)}</p>
+                </div>
+              `
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+  const hasStudioSync = Boolean(inspected.studioSyncedAt || String(inspected.impressionsCtr || '').includes('Studio Sync'));
+
   return `
     <section class="yx-card" aria-label="Inspected Video Analytics Depth">
       <div class="yx-card-top">
@@ -119,7 +162,13 @@ export function renderVideoInspectPanel(inspected, videoMeta = null) {
         <div>
           <span class="yx-eyebrow">IMPRESSIONS CTR</span>
           <strong class="yx-metric-val" style="display:block;margin-top:8px">${sanitizeText(inspected.impressionsCtr || 'Not available via API')}</strong>
-          <p class="yx-text-muted">YouTube Analytics v2 does not expose impression CTR via API.</p>
+          <p class="yx-text-muted">
+            ${
+              hasStudioSync
+                ? `${inspected.impressions && Number(inspected.impressions) > 0 ? `${safeLocale(inspected.impressions, '0')} impressions · ` : ''}Synced locally via Youlyx Chrome Extension.`
+                : 'YouTube Analytics v2 hides CTR. Use Youlyx Chrome Extension on studio.youtube.com to sync locally.'
+            }
+          </p>
           <button
             type="button"
             class="yx-btn-ghost yx-btn-sm"
@@ -130,6 +179,7 @@ export function renderVideoInspectPanel(inspected, videoMeta = null) {
           </button>
         </div>
       </div>
+      ${dropoffHtml}
     </section>
   `;
 }

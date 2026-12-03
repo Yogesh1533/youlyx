@@ -8,7 +8,10 @@
 - **Bring Your Own Model (Local or Cloud):** Configure **Ollama**, **LM Studio**, **OpenAI**, **OpenRouter**, or **Gemini** directly in **Settings** (or via `.env`) for Daily Ideas, Titles, Scripts, AI Coach, and Vision Thumbnail Critique.
 - **Multi-Channel & Any Niche:** Connect multiple YouTube channels with independent `longform` / `shorts` profiles, custom niche context, any ISO region, and any YouTube category.
 - **Quota-Disciplined Live YouTube API:** 6-hour per-channel SQLite caching, shared 8,000-unit daily budget meter, and a 50/day `search.list` cap so you stay comfortably inside the free YouTube Data API tier.
-- **Unified MV3 Chrome Extension (`chrome-extension/`):** Displays live Outlier and Keyword Opportunity overlays on YouTube watch/search pages + a Side Panel authenticated with a per-install local pairing token (zero hardcoded secrets).
+- **Unified MV3 Chrome Extension (`chrome-extension/`):** Displays live Outlier, True VPH, and Keyword Opportunity overlays + 1-click **Track Channel** on YouTube watch/search pages, plus a **YouTube Studio Bridge** (`studio.youtube.com`) with live as-you-type Title SEO checks and opt-in local Impressions/CTR sync.
+- **Built-In Free MCP Server (`youlyx-mcp`):** Connect Claude Desktop, Cursor, Windsurf, or Gemini CLI directly to your local Youlyx analytics, retention drop-off diagnostics, outliers, real transcripts, packaging history, and comment questions—at `$0/mo`.
+- **Real Transcripts & Retention Drop-Off Diagnostics:** Fetches timestamped YouTube captions (cached in SQLite) and correlates them with YouTube Analytics `audienceWatchRatio` retention curves to pinpoint the exact spoken lines causing viewer exits.
+- **Background VPH & Packaging History:** Batched snapshots (`1 quota unit / 50 videos`) compute true Views Per Hour (VPH) and automatically detect own & competitor title/thumbnail changes.
 
 ## Quick Start (Local)
 
@@ -40,6 +43,23 @@ docker compose up -d --build
 ```
 
 Then open `http://127.0.0.1:4173`. SQLite and encrypted tokens persist in the `youlyx_data` Docker volume (`/data`).
+
+## MCP Server Setup (`youlyx-mcp`)
+
+Open **Settings -> Local MCP Server** and click **Copy MCP Config JSON**, or add this to Claude Desktop / Cursor / Gemini CLI:
+
+```json
+{
+  "mcpServers": {
+    "youlyx": {
+      "command": "node",
+      "args": ["/absolute/path/to/youlyx/server/mcp.mjs"]
+    }
+  }
+}
+```
+
+Available MCP tools: `list_channels`, `get_channel_analytics`, `get_niche_outliers`, `get_keyword_opportunities`, `get_video_transcript`, `diagnose_retention_dropoffs`, `get_packaging_history`, and `get_comment_questions`.
 
 ## Chrome Extension Setup
 

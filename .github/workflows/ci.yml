@@ -27,6 +27,8 @@ jobs:
           node --check server/index.mjs
           node --check server/db.mjs
           node --check server/youtube-live.mjs
+          node --check server/transcripts.mjs
+          node --check server/mcp.mjs
           node --check scripts/dev.mjs
 
       - name: Run test suite

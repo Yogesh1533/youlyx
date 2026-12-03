@@ -57,6 +57,21 @@ export async function regenerateExtensionToken() {
   }
 }
 
+export async function runSnapshotBatch(channelId = '') {
+  try {
+    const res = await fetch('/api/snapshots/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channelId: channelId || ProviderState.selectedChannelId })
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
 export async function fetchProviderStatus() {
   try {
     const res = await fetch('/api/providers/status');

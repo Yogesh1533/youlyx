@@ -19,8 +19,10 @@ import {
   fetchLiveTrendingPayload,
   fetchLiveSimilarChannels,
   fetchLiveKeywordAnalysis,
-  fetchYouTubeSuggestions
+  fetchYouTubeSuggestions,
+  fetchVideosBatchStats
 } from './youtube-live.mjs';
+import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
 import {
   CACHE_TTL_MS,
   GLOBAL_DAILY_QUOTA_BUDGET,
@@ -66,7 +68,13 @@ import {
   saveCommentDraft,
   getCommentDraftsMap,
   saveMinedQuestions,
-  getMinedQuestions
+  getMinedQuestions,
+  recordRichSnapshots,
+  computeTrueVphMap,
+  listPackagingChanges,
+  upsertStudioMetrics,
+  getStudioMetricsMap,
+  getStudioMetric
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -323,29 +331,67 @@ function getQuotaSnapshot() {
   };
 }
 
+// Background Snapshot Tracker (own + niche videos -> true VPH + packaging history)
+const SNAPSHOT_INTERVAL_MINUTES = Math.max(
+  0,
+  Number(process.env.YOULYX_SNAPSHOT_INTERVAL_MINUTES ?? 360) || 0
+);
+
+async function runBatchedRichSnapshotsForChannel(channelId) {
+  const ch = getChannel(channelId);
+  if (!ch || !ch.connected || ch.needsReconnect) {
+    return { ok: false, snapshotsRecorded: 0, changesDetected: 0, reason: 'Channel not connected.' };
+  }
+  const token = await getValidAccessTokenForChannel(channelId);
+  if (!token) {
+    return { ok: false, snapshotsRecorded: 0, changesDetected: 0, reason: 'OAuth token unavailable.' };
+  }
+
+  const recorder = makeQuotaRecorder(channelId);
+  let snapshotsRecorded = 0;
+  let changesDetected = 0;
+
+  let uploadsId = ch.uploadsPlaylistId;
+  if (!uploadsId) {
+    const fresh = await fetchAuthenticatedChannel(token, recorder);
+    uploadsId = fresh.uploadsPlaylistId;
+    upsertChannel({ ...ch, ...fresh });
+  }
+
+  if (uploadsId) {
+    assertQuotaAvailable(2);
+    const ownVids = await fetchUploadsVideos(token, uploadsId, recorder, 15);
+    recordVideoSnapshots(channelId, ownVids);
+    const ownRes = recordRichSnapshots(channelId, ownVids, 'own');
+    snapshotsRecorded += ownRes.snapshotsRecorded;
+    changesDetected += ownRes.changesDetected;
+    const median = computeMedianViews(ownVids);
+    if (median > 0) {
+      upsertChannel({ ...ch, medianViews: median, videoCount: ownVids.length });
+    }
+  }
+
+  // Also snapshot up to 50 tracked competitor videos in ONE 1-unit videos.list call
+  const nicheOutliers = getStoredOutliers(channelId, ch.formatProfile);
+  const nicheVideoIds = nicheOutliers.map((v) => v.videoId).filter(Boolean).slice(0, 50);
+  if (nicheVideoIds.length > 0) {
+    assertQuotaAvailable(1);
+    const batchVids = await fetchVideosBatchStats(token, nicheVideoIds, recorder);
+    const compRes = recordRichSnapshots(channelId, batchVids, 'competitor');
+    snapshotsRecorded += compRes.snapshotsRecorded;
+    changesDetected += compRes.changesDetected;
+  }
+
+  return { ok: true, channelId, snapshotsRecorded, changesDetected };
+}
+
 // Startup snapshot check: store daily stats per video per channel in SQLite if older than 24 hours
 async function runStartupSnapshotsIfNeeded() {
   const channels = listChannels().filter((c) => c.connected && !c.needsReconnect);
   for (const ch of channels) {
     if (!shouldTakeChannelSnapshot(ch.channelId)) continue;
     try {
-      const token = await getValidAccessTokenForChannel(ch.channelId);
-      if (!token) continue;
-      const recorder = makeQuotaRecorder(ch.channelId);
-      let uploadsId = ch.uploadsPlaylistId;
-      if (!uploadsId) {
-        const fresh = await fetchAuthenticatedChannel(token, recorder);
-        uploadsId = fresh.uploadsPlaylistId;
-        upsertChannel({ ...ch, ...fresh });
-      }
-      if (uploadsId) {
-        const vids = await fetchUploadsVideos(token, uploadsId, recorder, 15);
-        recordVideoSnapshots(ch.channelId, vids);
-        const median = computeMedianViews(vids);
-        if (median > 0) {
-          upsertChannel({ ...ch, medianViews: median, videoCount: vids.length });
-        }
-      }
+      await runBatchedRichSnapshotsForChannel(ch.channelId);
     } catch {
       // Best-effort startup snapshot
     }
@@ -964,8 +1010,8 @@ function formatSecTs(totalSec = 0) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
 
-  // 13. CHROME EXTENSION CORS & ENDPOINT (/api/ext) — strict extension-only CORS, no cookies
-  if (url.pathname === '/api/ext') {
+  // 13. CHROME EXTENSION CORS & ENDPOINTS (/api/ext, /api/ext/studio-sync, /api/ext/track-competitor)
+  if (url.pathname === '/api/ext' || url.pathname.startsWith('/api/ext/')) {
     const reqOrigin = String(req.headers.origin || '');
     const configuredExtOrigin = String(process.env.YOULYX_EXT_ORIGIN || '').trim();
     const isExtOrigin = configuredExtOrigin
@@ -979,7 +1025,7 @@ const server = http.createServer(async (req, res) => {
       ...(isExtOrigin
         ? {
             'Access-Control-Allow-Origin': reqOrigin,
-            'Access-Control-Allow-Methods': 'GET, OPTIONS',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers': 'X-Youlyx-Token, Content-Type',
             Vary: 'Origin'
           }
@@ -1008,11 +1054,58 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ error: 'Invalid or missing extension token' }));
     }
 
+    // 13a. Local YouTube Studio Impressions & CTR Sync (strictly local 127.0.0.1 SQLite)
+    if (req.method === 'POST' && url.pathname === '/api/ext/studio-sync') {
+      const activeChannelId = getSelectedChannelId();
+      if (!activeChannelId) {
+        res.writeHead(400, extCorsHeaders);
+        return res.end(JSON.stringify({ ok: false, error: 'Connect a YouTube channel in Youlyx Settings first.' }));
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const items = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+      const synced = upsertStudioMetrics(activeChannelId, items);
+      if (synced > 0) {
+        clearChannelCache(activeChannelId);
+      }
+      res.writeHead(200, extCorsHeaders);
+      return res.end(JSON.stringify({ ok: true, channelId: activeChannelId, synced }));
+    }
+
+    // 13b. 1-Click Track Competitor from YouTube Watch Page
+    if (req.method === 'POST' && url.pathname === '/api/ext/track-competitor') {
+      const activeChannelId = getSelectedChannelId();
+      const token = activeChannelId ? await getValidAccessTokenForChannel(activeChannelId).catch(() => null) : null;
+      if (!activeChannelId || !token) {
+        res.writeHead(400, extCorsHeaders);
+        return res.end(JSON.stringify({ ok: false, error: 'Connect a YouTube channel in Youlyx Settings first.' }));
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const handleOrUrl = String(body.handleOrUrl || '').trim();
+      if (!handleOrUrl) {
+        res.writeHead(400, extCorsHeaders);
+        return res.end(JSON.stringify({ ok: false, error: 'Missing channel handle or URL.' }));
+      }
+      try {
+        assertQuotaAvailable(3);
+        const recorder = makeQuotaRecorder(activeChannelId);
+        const fetched = await fetchLiveCompetitorChannel(token, handleOrUrl, recorder);
+        upsertNicheChannel(activeChannelId, fetched.competitor, fetched.videos);
+        recordRichSnapshots(activeChannelId, fetched.videos, 'competitor');
+        res.writeHead(200, extCorsHeaders);
+        return res.end(JSON.stringify({ ok: true, competitor: fetched.competitor }));
+      } catch (err) {
+        res.writeHead(Number(err?.status || 400), extCorsHeaders);
+        return res.end(JSON.stringify({ ok: false, error: String(err?.message || 'Could not track channel.') }));
+      }
+    }
+
     const activeChannelId = getSelectedChannelId();
     const activeChannel = getChannel(activeChannelId);
     const videoId = String(url.searchParams.get('videoId') || '').trim();
     const query = String(url.searchParams.get('q') || '').trim();
     const rawViews = Number(url.searchParams.get('views') || 0);
+    const vphMap = activeChannelId ? computeTrueVphMap(activeChannelId) : {};
+    const trueVph = videoId && vphMap[videoId] ? vphMap[videoId].vph : null;
 
     let outlierScore = null;
     let outlierLabel = 'No baseline';
@@ -1070,6 +1163,7 @@ const server = http.createServer(async (req, res) => {
         formatProfile: activeChannel?.formatProfile || 'longform',
         outlierScore,
         outlierLabel,
+        trueVph,
         keywordOpportunity
       })
     );
@@ -1136,8 +1230,63 @@ const server = http.createServer(async (req, res) => {
         token: extToken,
         serverUrl: ALLOWED_ORIGIN
       },
+      mcp: {
+        command: 'node',
+        args: [path.join(rootDir, 'server', 'mcp.mjs')],
+        configJson: JSON.stringify(
+          {
+            mcpServers: {
+              youlyx: {
+                command: 'node',
+                args: [path.join(rootDir, 'server', 'mcp.mjs')]
+              }
+            }
+          },
+          null,
+          2
+        )
+      },
+      snapshots: {
+        intervalMinutes: SNAPSHOT_INTERVAL_MINUTES
+      },
       categories: YOUTUBE_CATEGORIES
     });
+  }
+
+  // 2d. Packaging History & True VPH Velocity
+  if (req.method === 'GET' && url.pathname === '/api/packaging-history') {
+    const channelId = String(url.searchParams.get('channelId') || getSelectedChannelId()).trim();
+    const limit = Number(url.searchParams.get('limit') || 50);
+    return sendJson(res, 200, {
+      ok: true,
+      channelId,
+      changes: channelId ? listPackagingChanges(channelId, limit) : [],
+      trueVphByVideo: channelId ? computeTrueVphMap(channelId) : {},
+      studioMetrics: channelId ? getStudioMetricsMap(channelId) : {},
+      snapshotIntervalMinutes: SNAPSHOT_INTERVAL_MINUTES
+    });
+  }
+
+  // 2e. Manual Batched Snapshot Trigger (own + tracked competitor videos -> VPH & Packaging diffs)
+  if (req.method === 'POST' && url.pathname === '/api/snapshots/run') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const channelId = String(body.channelId || getSelectedChannelId()).trim();
+    if (!channelId) {
+      return sendJson(res, 400, { ok: false, error: 'Connect a YouTube channel first.' });
+    }
+    try {
+      const result = await runBatchedRichSnapshotsForChannel(channelId);
+      return sendJson(res, result.ok ? 200 : 400, {
+        ...result,
+        changes: listPackagingChanges(channelId, 20),
+        trueVphByVideo: computeTrueVphMap(channelId)
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Snapshot run failed.')
+      });
+    }
   }
 
   // 2b. Save Runtime LLM & Vision Settings (encrypted API key in SQLite)
@@ -2310,17 +2459,50 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
           ...(payload.channel || {}),
           channelId: channel.channelId
         });
+        if (Array.isArray(payload.videos) && payload.videos.length > 0) {
+          recordRichSnapshots(channel.channelId, payload.videos, 'own');
+        }
         if (shouldTakeChannelSnapshot(channel.channelId) && Array.isArray(payload.videos)) {
           recordVideoSnapshots(channel.channelId, payload.videos);
         }
+        const studioMap = getStudioMetricsMap(channel.channelId);
+        const vphMap = computeTrueVphMap(channel.channelId);
+        const channelStudio = studioMap.__channel__ || null;
+        const kpis = Array.isArray(payload.kpis)
+          ? payload.kpis.map((kpi) => {
+              if (kpi.id === 'kpi-ctr' && channelStudio && channelStudio.ctrPct > 0) {
+                return {
+                  ...kpi,
+                  metric: `${channelStudio.ctrPct.toFixed(1)}%`,
+                  verdict: {
+                    status: channelStudio.ctrPct >= 5 ? 'good' : 'fix',
+                    text: 'Studio Sync'
+                  },
+                  title:
+                    channelStudio.impressions > 0
+                      ? `${channelStudio.impressions.toLocaleString('en-US')} impressions synced locally from YouTube Studio.`
+                      : 'Synced locally from YouTube Studio extension.'
+                };
+              }
+              return kpi;
+            })
+          : [];
+        const enrichedVideos = (payload.videos || []).map((v) => ({
+          ...v,
+          trueVph: vphMap[v.id]?.vph ?? null,
+          studioImpressions: studioMap[v.id]?.impressions ?? null,
+          studioCtrPct: studioMap[v.id]?.ctrPct ?? null
+        }));
         const velocityCard = computeChannelVelocityCard(
           channel.channelId,
-          payload.videos || [],
+          enrichedVideos,
           payload.channel?.medianViews || updatedCh?.medianViews || 0,
           updatedCh?.formatProfile || channel.formatProfile
         );
         return {
           ...payload,
+          kpis,
+          videos: enrichedVideos,
           channel: {
             ...payload.channel,
             formatProfile: updatedCh?.formatProfile || channel.formatProfile,
@@ -2346,7 +2528,30 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
     return handleLiveYouTubeRoute(
       `yt:analytics:${range}`,
       'youtubeAnalytics.channel',
-      (token, _ch, recorder) => fetchLiveAnalyticsPayload(token, range, recorder),
+      async (token, channel, recorder) => {
+        const live = await fetchLiveAnalyticsPayload(token, range, recorder);
+        const studioMap = getStudioMetricsMap(channel.channelId);
+        const vphMap = computeTrueVphMap(channel.channelId);
+        const chStudio = studioMap.__channel__ || null;
+        return {
+          ...live,
+          summary: {
+            ...live.summary,
+            ctr: chStudio && chStudio.ctrPct > 0 ? `${chStudio.ctrPct.toFixed(1)}%` : live.summary.ctr,
+            impressions: chStudio?.impressions ?? null,
+            ctrSource: chStudio && chStudio.ctrPct > 0 ? 'Studio Sync' : 'API Limit'
+          },
+          videos: (live.videos || []).map((v) => {
+            const sm = studioMap[v.videoId || v.id];
+            return {
+              ...v,
+              ctr: sm && sm.ctrPct > 0 ? `${sm.ctrPct.toFixed(1)}%` : v.ctr,
+              impressions: sm?.impressions ?? null,
+              trueVph: vphMap[v.videoId || v.id]?.vph ?? null
+            };
+          })
+        };
+      },
       {
         range,
         channel: {},
@@ -2360,7 +2565,7 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
     );
   }
 
-  // 10. ANALYTICS DEPTH — Per-video Inspect (retention curve + per-video traffic sources)
+  // 10. ANALYTICS DEPTH — Per-video Inspect (retention curve + real transcript drop-off diagnostics + Studio Sync CTR)
   if (req.method === 'GET' && url.pathname === '/api/youtube/video-inspect') {
     const videoId = String(url.searchParams.get('videoId') || '').trim();
     if (!videoId) {
@@ -2369,12 +2574,38 @@ Task: Answer this creator question with 1 short headline and 3 action bullets (m
     return handleLiveYouTubeRoute(
       `yt:inspect:${videoId}`,
       'youtubeAnalytics.videoInspect',
-      (token, _ch, recorder) => fetchLiveVideoInspectPayload(token, videoId, recorder),
+      async (token, channel, recorder) => {
+        const base = await fetchLiveVideoInspectPayload(token, videoId, recorder);
+        const studioMetric = getStudioMetric(channel.channelId, videoId);
+        const todayCached = getChannelCache(channel.channelId, 'yt:today');
+        const vidMeta = (todayCached?.videos || []).find((v) => (v.videoId || v.id) === videoId);
+        const transcript = await fetchRealYouTubeTranscript(videoId);
+        const dropoffAnalysis = analyzeRetentionDropoffs({
+          retentionCurve: base.retentionCurve || [],
+          transcriptSegments: transcript.ok ? transcript.segments : [],
+          durationSeconds: Number(vidMeta?.durationSeconds || 0)
+        });
+        return {
+          ...base,
+          impressionsCtr:
+            studioMetric && studioMetric.ctrPct > 0
+              ? `${studioMetric.ctrPct.toFixed(1)}% (Studio Sync)`
+              : base.impressionsCtr,
+          impressions:
+            studioMetric && studioMetric.impressions > 0
+              ? studioMetric.impressions
+              : base.impressions,
+          studioSyncedAt: studioMetric?.syncedAt || null,
+          transcriptSource: transcript.ok ? transcript.source : 'unavailable',
+          dropoffAnalysis
+        };
+      },
       {
         videoId,
         impressionsCtr: 'Not available via API',
         retentionCurve: [],
-        trafficSources: []
+        trafficSources: [],
+        dropoffAnalysis: null
       }
     );
   }
@@ -2611,4 +2842,17 @@ Return ONLY a JSON array of 3 strings: ["Question 1?", "Question 2?", "Question 
 server.listen(PORT, HOST, () => {
   console.log(`Youlyx production server bound strictly to http://${HOST}:${PORT}`);
   runStartupSnapshotsIfNeeded();
+  if (SNAPSHOT_INTERVAL_MINUTES > 0) {
+    const timer = setInterval(async () => {
+      const activeChannels = listChannels().filter((c) => c.connected && !c.needsReconnect);
+      for (const ch of activeChannels) {
+        try {
+          await runBatchedRichSnapshotsForChannel(ch.channelId);
+        } catch {
+          // Best-effort periodic snapshot
+        }
+      }
+    }, SNAPSHOT_INTERVAL_MINUTES * 60 * 1000);
+    timer.unref();
+  }
 });

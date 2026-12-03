@@ -127,5 +127,10 @@
   - Added runtime BYO LLM & Vision Provider configuration UI in Settings (`POST /api/settings/llm`) with 1-click presets (`Ollama`, `LM Studio`, `OpenAI`, `OpenRouter`, `Gemini`), AES-256-GCM encrypted key storage in SQLite, and local-endpoint support without API keys.
   - Removed 9 unused duplicate view files in `src/views/`, fixed `scripts/dev.mjs` API port alignment (`4174`), and added `server/*.sqlite*` to `.gitignore`.
   - Added `LICENSE` (MIT), `CONTRIBUTING.md`, `SECURITY.md`, `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`, updated `README.md`, and added `npm test` (`node --test`) automated test suite.
-- [ ] **Phase 2 (Next): Open-Source Differentiators**
-  - Built-in local MCP server (`youlyx-mcp`), real transcripts + retention drop-off diagnostics, background VPH & competitor thumbnail/title history snapshots, and local YouTube Studio Impressions/CTR extension bridge.
+- [x] **Phase 2: Open-Source Differentiators** *(Completed & Verified)*
+  - Built-in free local MCP server (`server/mcp.mjs`, `npm run mcp`, `youlyx-mcp` bin) with 8 tools + 2 resources and 1-click Copy MCP Config JSON in Settings.
+  - Real YouTube caption fetcher + Retention-to-Transcript Drop-Off Diagnostics (`server/transcripts.mjs`), wired into `GET /api/youtube/transcripts`, `GET /api/youtube/video-inspect`, Analytics Depth UI (`src/views/analytics.js`), and MCP.
+  - Background VPH & Packaging History snapshot tracker (`video_vph_snapshots`, `packaging_changes`, `GET /api/packaging-history`, `POST /api/snapshots/run`, batched 1-unit/50-videos scheduler).
+  - Local YouTube Studio Extension Bridge (`studio.youtube.com` live title SEO + opt-in local Impressions/CTR sync via `POST /api/ext/studio-sync`, merged into Today/Analytics/Inspect/MCP + 1-click Track Channel on `youtube.com/watch` via `POST /api/ext/track-competitor`).
+- [ ] **Phase 3 (Next): Full Creator OS & Community Ecosystem**
+  - Opt-in write-back with Change History rollback, multi-turn tool-calling AI Coach, local FFmpeg Shorts clipper, ComfyUI/Imagen Thumbnail Lab, and shareable Niche Packs / `npx youlyx`.

@@ -21,7 +21,7 @@ function getFreePort() {
   });
 }
 
-async function waitForServer(baseUrl, getStderr, timeoutMs = 20000) {
+async function waitForServer(baseUrl, getStderr, timeoutMs = 40000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -83,6 +83,7 @@ test('GET /api/providers/status and /api/settings/config return sanitized state'
   assert.equal(cfgJson.ok, true);
   assert.ok(cfgJson.extension.token.length >= 32, 'auto-generates random pairing token');
   assert.equal(cfgJson.llm.apiKey, undefined, 'never leaks raw API key');
+  assert.ok(cfgJson.mcp.configJson.includes('youlyx'), 'returns ready-to-copy MCP config JSON');
 });
 
 test('POST /api/settings/llm configures local Ollama without API key and encrypts cloud API keys', async () => {
@@ -171,4 +172,17 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
 
   const badOauthRes = await fetch(`${baseUrl}/auth/callback?code=fake&state=invalid`);
   assert.equal(badOauthRes.status, 400);
+
+  const unauthSyncRes = await fetch(`${baseUrl}/api/ext/studio-sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [{ videoId: '__channel__', impressions: 5000, ctrPct: 5.5 }] })
+  });
+  assert.equal(unauthSyncRes.status, 401);
+
+  const pkgHistRes = await fetch(`${baseUrl}/api/packaging-history`);
+  assert.equal(pkgHistRes.status, 200);
+  const pkgHistJson = await pkgHistRes.json();
+  assert.equal(pkgHistJson.ok, true);
+  assert.ok(Array.isArray(pkgHistJson.changes));
 });

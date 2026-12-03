@@ -1,12 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'youlyx-ytlive-test-'));
+process.env.YOULYX_DB_PATH = path.join(tmpDir, 'ytlive.sqlite');
+
+const {
   parseIsoDuration,
   formatDurationSeconds,
   formatCompactCount,
   computeMedianViews,
   computeMedianNumber
-} from '../server/youtube-live.mjs';
+} = await import('../server/youtube-live.mjs');
+
+test.after(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
 
 test('parseIsoDuration parses hours, minutes, and seconds', () => {
   assert.deepEqual(parseIsoDuration('PT59S'), { label: '00:59', seconds: 59 });

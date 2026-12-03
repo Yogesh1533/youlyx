@@ -224,6 +224,51 @@ db.exec(`
     created_at TEXT NOT NULL,
     PRIMARY KEY (channel_id, video_id)
   );
+
+  CREATE TABLE IF NOT EXISTS video_transcripts (
+    video_id TEXT PRIMARY KEY,
+    language TEXT NOT NULL DEFAULT 'en',
+    source TEXT NOT NULL DEFAULT 'youtube-captions',
+    segments_json TEXT NOT NULL DEFAULT '[]',
+    plain_text TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS video_vph_snapshots (
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    captured_at INTEGER NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'own',
+    title TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    views INTEGER NOT NULL DEFAULT 0,
+    likes INTEGER NOT NULL DEFAULT 0,
+    comments INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (channel_id, video_id, captured_at)
+  );
+
+  CREATE TABLE IF NOT EXISTS packaging_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'own',
+    field TEXT NOT NULL,
+    old_value TEXT NOT NULL DEFAULT '',
+    new_value TEXT NOT NULL DEFAULT '',
+    views_at_change INTEGER NOT NULL DEFAULT 0,
+    detected_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS studio_metrics (
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    ctr_pct REAL NOT NULL DEFAULT 0,
+    avg_view_duration_sec INTEGER NOT NULL DEFAULT 0,
+    source_page TEXT NOT NULL DEFAULT 'studio',
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, video_id)
+  );
 `);
 
 export function currentUtcDay() {
@@ -1257,4 +1302,277 @@ export function getMinedQuestions(channelId) {
     questions: JSON.parse(row.questions_json || '[]'),
     videoSentiments: JSON.parse(row.video_sentiments_json || '[]')
   };
+}
+
+// 12. REAL TRANSCRIPTS CACHE
+export function getCachedTranscript(videoId, maxAgeMs = 7 * 86400 * 1000) {
+  if (!videoId) return null;
+  const row = db
+    .prepare('SELECT * FROM video_transcripts WHERE video_id = ?')
+    .get(String(videoId));
+  if (!row) return null;
+  const ageMs = Date.now() - new Date(row.updated_at).getTime();
+  if (Number.isFinite(ageMs) && ageMs > maxAgeMs) return null;
+  try {
+    return {
+      videoId: row.video_id,
+      language: row.language,
+      source: row.source,
+      segments: JSON.parse(row.segments_json || '[]'),
+      plainText: row.plain_text || '',
+      updatedAt: row.updated_at
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedTranscript(videoId, { language = 'en', source = 'youtube-captions', segments = [], plainText = '' } = {}) {
+  if (!videoId) return null;
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO video_transcripts (video_id, language, source, segments_json, plain_text, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(video_id) DO UPDATE SET
+       language = excluded.language,
+       source = excluded.source,
+       segments_json = excluded.segments_json,
+       plain_text = excluded.plain_text,
+       updated_at = excluded.updated_at`
+  ).run(
+    String(videoId),
+    String(language || 'en'),
+    String(source || 'youtube-captions'),
+    JSON.stringify(Array.isArray(segments) ? segments : []),
+    String(plainText || ''),
+    nowIso
+  );
+  return getCachedTranscript(videoId);
+}
+
+// 13. TRUE VPH SNAPSHOTS & PACKAGING HISTORY (Title/Thumbnail Diffs)
+export function recordRichSnapshots(channelId, videos = [], scope = 'own', nowMs = Date.now()) {
+  if (!channelId || !Array.isArray(videos) || videos.length === 0) {
+    return { snapshotsRecorded: 0, changesDetected: 0 };
+  }
+  const latestStmt = db.prepare(
+    `SELECT * FROM video_vph_snapshots
+     WHERE channel_id = ? AND video_id = ?
+     ORDER BY captured_at DESC
+     LIMIT 1`
+  );
+  const insertSnap = db.prepare(
+    `INSERT OR REPLACE INTO video_vph_snapshots (
+       channel_id, video_id, captured_at, scope, title, thumbnail_url, views, likes, comments
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const insertChange = db.prepare(
+    `INSERT INTO packaging_changes (
+       channel_id, video_id, scope, field, old_value, new_value, views_at_change, detected_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  const detectedIso = new Date(nowMs).toISOString();
+  let snapshotsRecorded = 0;
+  let changesDetected = 0;
+
+  for (const v of videos) {
+    const vidId = String(v.videoId || v.id || '').trim();
+    if (!vidId) continue;
+    const title = String(v.title || '').trim();
+    const thumbnailUrl = String(
+      v.thumbnailUrl || `https://i.ytimg.com/vi/${vidId}/mqdefault.jpg`
+    ).trim();
+    const views = Number(v.viewsNum ?? v.views ?? 0) || 0;
+    const likes = Number(v.likesNum ?? v.likes ?? 0) || 0;
+    const comments = Number(v.commentsNum ?? v.commentCount ?? v.comments ?? 0) || 0;
+
+    const prev = latestStmt.get(String(channelId), vidId);
+    if (prev) {
+      if (prev.title && title && prev.title !== title) {
+        insertChange.run(String(channelId), vidId, String(scope), 'title', prev.title, title, views, detectedIso);
+        changesDetected += 1;
+      }
+      if (prev.thumbnail_url && thumbnailUrl && prev.thumbnail_url !== thumbnailUrl) {
+        insertChange.run(
+          String(channelId),
+          vidId,
+          String(scope),
+          'thumbnail',
+          prev.thumbnail_url,
+          thumbnailUrl,
+          views,
+          detectedIso
+        );
+        changesDetected += 1;
+      }
+    }
+
+    insertSnap.run(
+      String(channelId),
+      vidId,
+      Math.floor(nowMs),
+      String(scope),
+      title,
+      thumbnailUrl,
+      views,
+      likes,
+      comments
+    );
+    snapshotsRecorded += 1;
+  }
+
+  return { snapshotsRecorded, changesDetected };
+}
+
+export function computeTrueVphMap(channelId) {
+  if (!channelId) return {};
+  const rows = db
+    .prepare(
+      `SELECT video_id, captured_at, views, title, scope
+       FROM video_vph_snapshots
+       WHERE channel_id = ?
+       ORDER BY video_id ASC, captured_at DESC`
+    )
+    .all(String(channelId));
+
+  const byVideo = new Map();
+  for (const r of rows) {
+    if (!byVideo.has(r.video_id)) byVideo.set(r.video_id, []);
+    byVideo.get(r.video_id).push(r);
+  }
+
+  const out = {};
+  for (const [videoId, snaps] of byVideo.entries()) {
+    if (snaps.length < 2) continue;
+    const latest = snaps[0];
+    // Pick the most recent prior snapshot at least 15 minutes older (preferring ~1-24h window)
+    const prior =
+      snaps.find((s) => Number(latest.captured_at) - Number(s.captured_at) >= 15 * 60 * 1000) ||
+      snaps[1];
+    const deltaMs = Number(latest.captured_at) - Number(prior.captured_at);
+    if (deltaMs <= 0) continue;
+    const hoursElapsed = Number((deltaMs / 3_600_000).toFixed(2));
+    const deltaViews = Math.max(0, Number(latest.views) - Number(prior.views));
+    const vph = Math.round(deltaViews / Math.max(hoursElapsed, 0.25));
+    out[videoId] = {
+      videoId,
+      title: latest.title,
+      scope: latest.scope,
+      vph,
+      deltaViews,
+      hoursElapsed,
+      latestViews: Number(latest.views),
+      capturedAt: new Date(Number(latest.captured_at)).toISOString()
+    };
+  }
+  return out;
+}
+
+export function listPackagingChanges(channelId, limit = 50) {
+  if (!channelId) return [];
+  const rows = db
+    .prepare(
+      `SELECT * FROM packaging_changes
+       WHERE channel_id = ?
+       ORDER BY detected_at DESC, id DESC
+       LIMIT ?`
+    )
+    .all(String(channelId), Math.max(1, Math.min(200, Number(limit) || 50)));
+  return rows.map((r) => ({
+    id: r.id,
+    channelId: r.channel_id,
+    videoId: r.video_id,
+    scope: r.scope,
+    field: r.field,
+    oldValue: r.old_value,
+    newValue: r.new_value,
+    viewsAtChange: Number(r.views_at_change || 0),
+    detectedAt: r.detected_at
+  }));
+}
+
+// 14. LOCAL YOUTUBE STUDIO EXTENSION SYNC (Impressions & CTR)
+export function upsertStudioMetrics(channelId, items = []) {
+  if (!channelId || !Array.isArray(items) || items.length === 0) return 0;
+  const stmt = db.prepare(
+    `INSERT INTO studio_metrics (
+       channel_id, video_id, impressions, ctr_pct, avg_view_duration_sec, source_page, synced_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel_id, video_id) DO UPDATE SET
+       impressions = CASE WHEN excluded.impressions > 0 THEN excluded.impressions ELSE studio_metrics.impressions END,
+       ctr_pct = CASE WHEN excluded.ctr_pct > 0 THEN excluded.ctr_pct ELSE studio_metrics.ctr_pct END,
+       avg_view_duration_sec = CASE WHEN excluded.avg_view_duration_sec > 0 THEN excluded.avg_view_duration_sec ELSE studio_metrics.avg_view_duration_sec END,
+       source_page = excluded.source_page,
+       synced_at = excluded.synced_at`
+  );
+  const nowIso = new Date().toISOString();
+  let count = 0;
+  for (const item of items) {
+    const vid = String(item.videoId || '__channel__').trim().slice(0, 64);
+    const impressions = Math.max(0, Math.min(10_000_000_000, Math.round(Number(item.impressions) || 0)));
+    const ctrPct = Math.max(0, Math.min(100, Number(Number(item.ctrPct || 0).toFixed(2))));
+    const avdSec = Math.max(0, Math.min(86400, Math.round(Number(item.avgViewDurationSec) || 0)));
+    if (impressions <= 0 && ctrPct <= 0 && avdSec <= 0) continue;
+    stmt.run(
+      String(channelId),
+      vid,
+      impressions,
+      ctrPct,
+      avdSec,
+      String(item.sourcePage || 'studio').slice(0, 64),
+      nowIso
+    );
+    count += 1;
+  }
+  return count;
+}
+
+export function getStudioMetricsMap(channelId) {
+  if (!channelId) return {};
+  const rows = db
+    .prepare('SELECT * FROM studio_metrics WHERE channel_id = ?')
+    .all(String(channelId));
+  const out = {};
+  for (const r of rows) {
+    out[r.video_id] = {
+      videoId: r.video_id,
+      impressions: Number(r.impressions || 0),
+      ctrPct: Number(r.ctr_pct || 0),
+      avgViewDurationSec: Number(r.avg_view_duration_sec || 0),
+      sourcePage: r.source_page || 'studio',
+      syncedAt: r.synced_at
+    };
+  }
+  return out;
+}
+
+export function getStudioMetric(channelId, videoId) {
+  if (!channelId || !videoId) return null;
+  const map = getStudioMetricsMap(channelId);
+  return map[String(videoId)] || null;
+}
+
+export function listChannelComments(channelId, limit = 50) {
+  if (!channelId) return [];
+  const rows = db
+    .prepare(
+      `SELECT * FROM comments
+       WHERE channel_id = ?
+       ORDER BY is_question DESC, likes DESC
+       LIMIT ?`
+    )
+    .all(String(channelId), Math.max(1, Math.min(200, Number(limit) || 50)));
+  return rows.map((r) => ({
+    id: r.comment_id,
+    videoId: r.video_id,
+    videoTitle: r.video_title,
+    author: r.author,
+    text: r.text,
+    publishedAt: r.published_at,
+    likes: Number(r.likes || 0),
+    isQuestion: Boolean(r.is_question),
+    sentiment: r.sentiment,
+    answered: Boolean(r.answered)
+  }));
 }
