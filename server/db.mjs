@@ -1,14 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = process.env.YOULYX_DB_PATH
+const REQUESTED_DB_PATH = process.env.YOULYX_DB_PATH
   ? path.resolve(process.env.YOULYX_DB_PATH)
   : path.join(__dirname, '.youlyx.sqlite');
-
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 export const YOUTUBE_CATEGORIES = Object.freeze({
   '1': 'Film & Animation',
@@ -42,15 +41,69 @@ export const GLOBAL_DAILY_QUOTA_BUDGET = 8000;
 export const SEARCH_LIST_DAILY_CAP = 50;
 export const VISION_DAILY_CAP = 20;
 
-const db = new DatabaseSync(DB_PATH);
-try {
-  fs.chmodSync(DB_PATH, 0o600);
-} catch {
-  // Best effort on chmod
+function tryOpenAndConfigureDb(targetPath) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const instance = new DatabaseSync(targetPath);
+  try {
+    fs.chmodSync(targetPath, 0o600);
+  } catch {
+    // Best effort on chmod
+  }
+  try {
+    instance.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    return instance;
+  } catch (walErr) {
+    // Network/SMB/exFAT volumes often reject SQLite WAL shared-memory locks.
+    // Try standard rollback journal mode on the same file first.
+    try {
+      instance.exec('PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;');
+      return instance;
+    } catch {
+      try {
+        instance.close();
+      } catch {
+        // ignore close failure
+      }
+      throw walErr;
+    }
+  }
 }
 
+function openDatabaseWithFallback() {
+  try {
+    return { db: tryOpenAndConfigureDb(REQUESTED_DB_PATH), dbPath: REQUESTED_DB_PATH };
+  } catch (err) {
+    // If the user explicitly set YOULYX_DB_PATH, rethrow rather than silently redirecting.
+    if (process.env.YOULYX_DB_PATH) {
+      throw err;
+    }
+    const localDir = path.join(os.homedir(), '.youlyx');
+    const fallbackPath = path.join(localDir, 'youlyx.sqlite');
+    fs.mkdirSync(localDir, { recursive: true });
+
+    // Migrate existing DB + WAL once to local SSD if not yet present so no channel data is lost.
+    if (!fs.existsSync(fallbackPath) && fs.existsSync(REQUESTED_DB_PATH)) {
+      try {
+        fs.copyFileSync(REQUESTED_DB_PATH, fallbackPath);
+        if (fs.existsSync(`${REQUESTED_DB_PATH}-wal`)) {
+          fs.copyFileSync(`${REQUESTED_DB_PATH}-wal`, `${fallbackPath}-wal`);
+        }
+      } catch {
+        // Proceed with fresh local DB if copy fails
+      }
+    }
+
+    const fallbackDb = tryOpenAndConfigureDb(fallbackPath);
+    console.warn(
+      `[Youlyx] SQLite could not open ${REQUESTED_DB_PATH} on this volume (likely SMB/network mount). Using local database at ${fallbackPath}.`
+    );
+    return { db: fallbackDb, dbPath: fallbackPath };
+  }
+}
+
+const { db, dbPath: DB_PATH } = openDatabaseWithFallback();
+
 db.exec(`
-  PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS server_config (
