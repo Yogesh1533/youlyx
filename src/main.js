@@ -101,9 +101,21 @@ import {
   ChaptersAdapter
 } from './providers/step10-adapters.js';
 import { sanitizeText } from './utils/sanitize.js';
+import {
+  animateRouteEntrance,
+  animateSidebarActiveIndicator,
+  animateCmdPaletteOpen,
+  animateCmdPaletteClose,
+  animatePopoverOpen,
+  animateToastShow,
+  animateToastHide,
+  animateThemeToggle,
+  bindShellChromeMotion
+} from './utils/motion.js';
 
 const AppState = {
   currentRouteId: 'today',
+  lastAnimatedRouteId: '',
   theme: localStorage.getItem('youlyx_theme') || 'dark',
   switcherOpen: false,
   confirmDisconnectChannel: null,
@@ -168,13 +180,14 @@ document.addEventListener(
   true
 );
 
-function applyTheme(theme) {
+function applyTheme(theme, { animateIcon = false } = {}) {
   AppState.theme = theme === 'light' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', AppState.theme);
   localStorage.setItem('youlyx_theme', AppState.theme);
   const btn = document.getElementById('yx-theme-toggle');
   if (btn) {
     btn.innerHTML = icon(AppState.theme === 'dark' ? 'sun' : 'moon', { size: 17 });
+    if (animateIcon) animateThemeToggle(btn);
   }
 }
 
@@ -248,6 +261,10 @@ function updateSidebarProfile() {
       </div>
     </div>
   `;
+
+  if (AppState.switcherOpen) {
+    animatePopoverOpen(document.getElementById('yx-switcher-menu'));
+  }
 }
 
 function renderSidebar() {
@@ -280,6 +297,8 @@ function renderSidebar() {
     `
     )
     .join('');
+
+  requestAnimationFrame(() => animateSidebarActiveIndicator(nav));
 }
 
 function renderBreadcrumb() {
@@ -763,7 +782,36 @@ function renderSettingsView() {
   `;
 }
 
-function renderCanvas() {
+function getRouteViewHtml(routeId) {
+  if (routeId === 'today') return renderTodayView();
+  if (routeId === 'settings') return renderSettingsView();
+  if (routeId === 'analytics') return renderChannelAnalyticsView(AppState.analyticsData);
+  if (routeId === 'subscribers') return renderSubscribersView(AppState.analyticsData);
+  if (routeId === 'earnings') return renderEarningsView(AppState.analyticsData);
+  if (routeId === 'keywords') return renderKeywordsView();
+  if (routeId === 'outliers') return renderOutliersView();
+  if (routeId === 'trending') return renderTrendingView();
+  if (routeId === 'ideas') return renderDailyIdeasView();
+  if (routeId === 'ai-coach') return renderAiCoachView();
+  if (routeId === 'competitors') return renderCompetitorsView();
+  if (routeId === 'similar-channels') return renderSimilarChannelsView();
+  if (routeId === 'titles') return renderTitlesView();
+  if (routeId === 'thumbnails') return renderThumbnailsView();
+  if (routeId === 'video-seo') return renderVideoSeoView();
+  if (routeId === 'comments') return renderCommentsView();
+  if (routeId === 'scripts') return renderScriptsView();
+  if (routeId === 'studio') return renderStudioView();
+  if (routeId === 'ab-tests') return renderAbTestsView();
+  if (routeId === 'chapters') return renderChaptersView();
+  if (routeId === 'transcripts') return renderTranscriptsView();
+  if (routeId === 'social-outliers') return renderSocialOutliersView();
+  if (routeId === 'scheduler') return renderSchedulerView();
+  if (routeId === 'bookmarks') return renderBookmarksView();
+  if (routeId === 'change-history') return renderChangeHistoryView();
+  return '';
+}
+
+function renderCanvas({ forceAnimate = false } = {}) {
   const canvas = document.getElementById('yx-canvas');
   if (!canvas) return;
 
@@ -771,107 +819,11 @@ function renderCanvas() {
   renderSidebar();
 
   const routeId = AppState.currentRouteId;
+  const isRouteChange = forceAnimate || AppState.lastAnimatedRouteId !== routeId;
+  canvas.innerHTML = getRouteViewHtml(routeId);
+  AppState.lastAnimatedRouteId = routeId;
 
-  if (routeId === 'today') {
-    canvas.innerHTML = renderTodayView();
-    return;
-  }
-  if (routeId === 'settings') {
-    canvas.innerHTML = renderSettingsView();
-    return;
-  }
-  if (routeId === 'analytics') {
-    canvas.innerHTML = renderChannelAnalyticsView(AppState.analyticsData);
-    return;
-  }
-  if (routeId === 'subscribers') {
-    canvas.innerHTML = renderSubscribersView(AppState.analyticsData);
-    return;
-  }
-  if (routeId === 'earnings') {
-    canvas.innerHTML = renderEarningsView(AppState.analyticsData);
-    return;
-  }
-  if (routeId === 'keywords') {
-    canvas.innerHTML = renderKeywordsView();
-    return;
-  }
-  if (routeId === 'outliers') {
-    canvas.innerHTML = renderOutliersView();
-    return;
-  }
-  if (routeId === 'trending') {
-    canvas.innerHTML = renderTrendingView();
-    return;
-  }
-  if (routeId === 'ideas') {
-    canvas.innerHTML = renderDailyIdeasView();
-    return;
-  }
-  if (routeId === 'ai-coach') {
-    canvas.innerHTML = renderAiCoachView();
-    return;
-  }
-  if (routeId === 'competitors') {
-    canvas.innerHTML = renderCompetitorsView();
-    return;
-  }
-  if (routeId === 'similar-channels') {
-    canvas.innerHTML = renderSimilarChannelsView();
-    return;
-  }
-  if (routeId === 'titles') {
-    canvas.innerHTML = renderTitlesView();
-    return;
-  }
-  if (routeId === 'thumbnails') {
-    canvas.innerHTML = renderThumbnailsView();
-    return;
-  }
-  if (routeId === 'video-seo') {
-    canvas.innerHTML = renderVideoSeoView();
-    return;
-  }
-  if (routeId === 'comments') {
-    canvas.innerHTML = renderCommentsView();
-    return;
-  }
-  if (routeId === 'scripts') {
-    canvas.innerHTML = renderScriptsView();
-    return;
-  }
-  if (routeId === 'studio') {
-    canvas.innerHTML = renderStudioView();
-    return;
-  }
-  if (routeId === 'ab-tests') {
-    canvas.innerHTML = renderAbTestsView();
-    return;
-  }
-  if (routeId === 'chapters') {
-    canvas.innerHTML = renderChaptersView();
-    return;
-  }
-  if (routeId === 'transcripts') {
-    canvas.innerHTML = renderTranscriptsView();
-    return;
-  }
-  if (routeId === 'social-outliers') {
-    canvas.innerHTML = renderSocialOutliersView();
-    return;
-  }
-  if (routeId === 'scheduler') {
-    canvas.innerHTML = renderSchedulerView();
-    return;
-  }
-  if (routeId === 'bookmarks') {
-    canvas.innerHTML = renderBookmarksView();
-    return;
-  }
-  if (routeId === 'change-history') {
-    canvas.innerHTML = renderChangeHistoryView();
-    return;
-  }
+  animateRouteEntrance(canvas, { animateCards: isRouteChange });
 }
 
 async function ensureAnalyticsLoaded(range = AnalyticsAdapter.currentRange, { force = false } = {}) {
@@ -1033,9 +985,9 @@ function showToast(msg) {
     document.body.appendChild(toast);
   }
   toast.textContent = msg;
-  toast.classList.add('is-visible');
+  animateToastShow(toast);
   clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => toast.classList.remove('is-visible'), 2600);
+  toast._timer = setTimeout(() => animateToastHide(toast), 2600);
 }
 
 // Command Palette (Cmd+K / Ctrl+K)
@@ -1045,8 +997,9 @@ function openCmdPalette() {
   AppState.cmdIndex = 0;
   AppState.cmdAiState = null;
   const backdrop = document.getElementById('yx-cmd-backdrop');
+  const modal = backdrop?.querySelector('.yx-cmd-modal');
   const input = document.getElementById('yx-cmd-input');
-  if (backdrop) backdrop.hidden = false;
+  animateCmdPaletteOpen(backdrop, modal);
   renderCmdResults();
   if (input) {
     input.value = '';
@@ -1058,7 +1011,8 @@ function closeCmdPalette() {
   AppState.cmdOpen = false;
   AppState.cmdAiState = null;
   const backdrop = document.getElementById('yx-cmd-backdrop');
-  if (backdrop) backdrop.hidden = true;
+  const modal = backdrop?.querySelector('.yx-cmd-modal');
+  animateCmdPaletteClose(backdrop, modal);
 }
 
 function getFilteredCmdItems() {
@@ -1222,7 +1176,7 @@ function bindEvents() {
 
   // Theme toggle
   document.getElementById('yx-theme-toggle')?.addEventListener('click', () => {
-    applyTheme(AppState.theme === 'dark' ? 'light' : 'dark');
+    applyTheme(AppState.theme === 'dark' ? 'light' : 'dark', { animateIcon: true });
   });
 
   // Command palette trigger
@@ -2440,8 +2394,9 @@ async function init() {
   applyTheme(AppState.theme);
   renderSidebar();
   renderBreadcrumb();
-  renderCanvas();
+  renderCanvas({ forceAnimate: true });
   bindEvents();
+  bindShellChromeMotion();
 
   await Promise.all([fetchProviderStatus(), fetchSettingsConfig()]);
   await Promise.all([
@@ -2452,7 +2407,7 @@ async function init() {
 
   updateSidebarProfile();
   renderSidebar();
-  renderCanvas();
+  renderCanvas({ forceAnimate: true });
 }
 
 init();

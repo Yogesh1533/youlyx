@@ -6457,6 +6457,152 @@ dialog::backdrop {
   cursor: help;
 }
 
+/* ==========================================================================
+   Framer Motion (motion.dev) UI Polish & Surface Depth
+   ========================================================================== */
+
+.yx-main-wrap {
+  background:
+    radial-gradient(
+      920px 380px at 50% -120px,
+      color-mix(in srgb, var(--yx-accent) 9%, transparent),
+      transparent 70%
+    ),
+    var(--yx-bg);
+}
+
+.yx-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--yx-surface) 82%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Shared-element-style spring active pill in Sidebar */
+.yx-nav {
+  position: relative;
+}
+
+.yx-nav-active-pill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--yx-accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--yx-accent) 28%, transparent);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--yx-accent) 12%, transparent);
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform, width, height;
+}
+
+.yx-nav-item {
+  position: relative;
+  z-index: 1;
+  transition: color 0.16s ease, background-color 0.16s ease;
+}
+
+.yx-nav.has-motion-pill .yx-nav-item.is-active,
+.yx-nav.has-motion-pill .yx-nav-item[aria-current="page"] {
+  background: transparent;
+}
+
+/* Specular card depth & calm hover lift */
+.yx-card,
+.yx-hero-card,
+.yx-kpi-tile {
+  will-change: transform, opacity;
+  transition: border-color 0.2s ease, box-shadow 0.22s ease, background-color 0.18s ease;
+}
+
+.yx-card:hover,
+.yx-kpi-tile:hover {
+  border-color: color-mix(in srgb, var(--yx-accent) 34%, var(--yx-border));
+  box-shadow:
+    var(--yx-shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--yx-accent) 10%, transparent);
+}
+
+.yx-hero-card {
+  border-color: color-mix(in srgb, var(--yx-accent) 24%, var(--yx-border));
+  background:
+    linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--yx-accent) 6%, var(--yx-surface)) 0%,
+      var(--yx-surface) 60%
+    );
+}
+
+/* Crisp tabular numbers across KPIs, scores, and analytics tables */
+.yx-metric-val,
+.yx-score-num,
+.yx-kpi-tile strong,
+.yx-table td,
+.yx-badge {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle thumbnail zoom on card hover */
+.yx-video-thumb {
+  overflow: hidden;
+}
+
+.yx-video-thumb-img {
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.yx-card:hover .yx-video-thumb-img,
+.yx-video-thumb:hover .yx-video-thumb-img {
+  transform: scale(1.03);
+}
+
+/* Elevated primary CTA sheen + focus glow */
+.yx-btn-primary {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.22) inset,
+    0 4px 14px color-mix(in srgb, var(--yx-accent) 26%, transparent);
+}
+
+.yx-btn-primary:hover {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.26) inset,
+    0 6px 20px color-mix(in srgb, var(--yx-accent) 34%, transparent);
+}
+
+/* Glassmorphic Cmd+K Modal & Toast */
+.yx-modal-backdrop {
+  background: rgba(9, 13, 22, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.yx-cmd-modal {
+  border-color: color-mix(in srgb, var(--yx-accent) 24%, var(--yx-border));
+  box-shadow:
+    var(--yx-shadow-popover),
+    0 0 0 1px color-mix(in srgb, var(--yx-accent) 10%, transparent);
+}
+
+.yx-toast {
+  border: 1px solid color-mix(in srgb, var(--yx-accent) 30%, var(--yx-border));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .yx-card,
+  .yx-hero-card,
+  .yx-kpi-tile,
+  .yx-nav-active-pill,
+  .yx-video-thumb-img {
+    transition: none !important;
+    animation: none !important;
+    will-change: auto !important;
+  }
+}
+
 
 
 

@@ -27,6 +27,7 @@
   },
   "dependencies": {
     "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
-    "lucide": "^1.77.0"
+    "lucide": "^1.77.0",
+    "motion": "^14.14.0"
   }
 }
