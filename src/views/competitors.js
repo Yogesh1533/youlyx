@@ -63,7 +63,17 @@ export function renderCompetitorsView() {
       <header class="yx-page-header">
         <div>
           <h1 class="yx-page-title">Competitors &amp; Niche List</h1>
-          <p class="yx-page-sub">Track channels in this niche to power Outliers and Similar Channels.</p>
+          <p class="yx-page-sub">Track channels in this niche to power Outliers, VPH snapshots, and zero-quota RSS alerts.</p>
+        </div>
+        <div class="yx-header-meta">
+          <button
+            type="button"
+            class="yx-btn-ghost"
+            data-action="comp-rss-sync"
+            ${competitors.length === 0 ? 'disabled' : ''}
+          >
+            0-Quota RSS Sync
+          </button>
         </div>
       </header>
 

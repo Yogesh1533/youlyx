@@ -230,6 +230,44 @@ export async function importYouTubeStudioCsv(csvText) {
   }
 }
 
+export async function syncCompetitorsRss() {
+  try {
+    const res = await fetch('/api/competitors/rss-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    return await res.json();
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function fetchDiscoveredOutliers() {
+  try {
+    const res = await fetch('/api/outliers/discover');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch {
+    return { ok: false, items: [] };
+  }
+}
+
+export async function discoverHiddenOutliersLive({ query, maxSubscribers = 100000, days = 180 } = {}) {
+  try {
+    const res = await fetch('/api/outliers/discover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, maxSubscribers, days })
+    });
+    const data = await res.json().catch(() => ({}));
+    await fetchProviderStatus();
+    return { status: res.status, ...data };
+  } catch {
+    return { status: 503, ok: false, error: 'Local server not reachable.' };
+  }
+}
+
 export async function fetchProviderStatus() {
   try {
     const res = await fetch('/api/providers/status');

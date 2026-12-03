@@ -249,4 +249,14 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
   const exportCsv = await exportRes.text();
   assert.ok(exportCsv.includes('Growth Quadrant'));
   assert.ok(exportCsv.includes('hidden-gem'));
+
+  // Step 2: Thumbnail archive path traversal protection & hidden outlier discovery listing
+  const badThumbRes = await fetch(`${baseUrl}/api/thumb-archive/..%2F.env`);
+  assert.equal(badThumbRes.status, 404);
+
+  const discListRes = await fetch(`${baseUrl}/api/outliers/discover`);
+  assert.equal(discListRes.status, 200);
+  const discListJson = await discListRes.json();
+  assert.equal(discListJson.ok, true);
+  assert.ok(Array.isArray(discListJson.items));
 });

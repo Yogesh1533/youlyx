@@ -310,6 +310,40 @@ db.exec(`
     imported_at TEXT NOT NULL,
     PRIMARY KEY (channel_id, video_id)
   );
+
+  CREATE TABLE IF NOT EXISTS thumbnail_archive (
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'own',
+    sha256 TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    views_at_capture INTEGER NOT NULL DEFAULT 0,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, video_id, sha256)
+  );
+
+  CREATE TABLE IF NOT EXISTS discovered_outliers (
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    query TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT '',
+    duration TEXT NOT NULL DEFAULT '00:00',
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    views INTEGER NOT NULL DEFAULT 0,
+    competitor_channel_id TEXT NOT NULL DEFAULT '',
+    competitor_title TEXT NOT NULL DEFAULT '',
+    competitor_handle TEXT NOT NULL DEFAULT '',
+    competitor_avatar_url TEXT NOT NULL DEFAULT '',
+    subscribers INTEGER NOT NULL DEFAULT 0,
+    channel_median_views INTEGER NOT NULL DEFAULT 0,
+    outlier_score REAL NOT NULL DEFAULT 0,
+    views_per_sub REAL NOT NULL DEFAULT 0,
+    baseline_source TEXT NOT NULL DEFAULT 'views-per-sub',
+    discovered_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, video_id)
+  );
 `);
 
 export function currentUtcDay() {
@@ -1936,4 +1970,172 @@ export function getStudioCsvTotals(channelId = '__csv__') {
   } catch {
     return null;
   }
+}
+
+// 19. BYTE-HASH THUMBNAIL ARCHIVE (Detects true visual swaps even when YouTube keeps the same URL)
+export function recordThumbnailFingerprint(
+  channelId,
+  { videoId, scope = 'own', sha256, fileName, views = 0, nowIso = new Date().toISOString() } = {}
+) {
+  if (!channelId || !videoId || !sha256 || !fileName) {
+    return { recorded: false, changed: false };
+  }
+
+  const prev = db
+    .prepare(
+      `SELECT sha256, file_name FROM thumbnail_archive
+       WHERE channel_id = ? AND video_id = ?
+       ORDER BY captured_at DESC
+       LIMIT 1`
+    )
+    .get(String(channelId), String(videoId));
+
+  let changed = false;
+  if (prev && prev.sha256 !== sha256) {
+    db.prepare(
+      `INSERT INTO packaging_changes (
+         channel_id, video_id, scope, field, old_value, new_value, views_at_change, detected_at
+       ) VALUES (?, ?, ?, 'thumbnail', ?, ?, ?, ?)`
+    ).run(
+      String(channelId),
+      String(videoId),
+      String(scope),
+      `/api/thumb-archive/${prev.file_name}`,
+      `/api/thumb-archive/${fileName}`,
+      Number(views || 0),
+      nowIso
+    );
+    changed = true;
+  }
+
+  db.prepare(
+    `INSERT OR IGNORE INTO thumbnail_archive (
+       channel_id, video_id, scope, sha256, file_name, views_at_capture, captured_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(channelId),
+    String(videoId),
+    String(scope),
+    String(sha256),
+    String(fileName),
+    Number(views || 0),
+    nowIso
+  );
+
+  return { recorded: true, changed };
+}
+
+export function listThumbnailArchive(channelId, videoId = '') {
+  if (!channelId) return [];
+  const rows = videoId
+    ? db
+        .prepare(
+          'SELECT * FROM thumbnail_archive WHERE channel_id = ? AND video_id = ? ORDER BY captured_at DESC'
+        )
+        .all(String(channelId), String(videoId))
+    : db
+        .prepare('SELECT * FROM thumbnail_archive WHERE channel_id = ? ORDER BY captured_at DESC LIMIT 60')
+        .all(String(channelId));
+  return rows.map((r) => ({
+    channelId: r.channel_id,
+    videoId: r.video_id,
+    scope: r.scope,
+    sha256: r.sha256,
+    fileName: r.file_name,
+    archiveUrl: `/api/thumb-archive/${r.file_name}`,
+    viewsAtCapture: Number(r.views_at_capture || 0),
+    capturedAt: r.captured_at
+  }));
+}
+
+// 20. HIDDEN SMALL-CHANNEL DISCOVERED OUTLIERS
+export function saveDiscoveredOutliers(channelId = '__discover__', query = '', items = []) {
+  const scopeId = String(channelId || '__discover__');
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const nowIso = new Date().toISOString();
+  const stmt = db.prepare(
+    `INSERT INTO discovered_outliers (
+       channel_id, video_id, query, title, thumbnail_url, published_at, duration, duration_seconds,
+       views, competitor_channel_id, competitor_title, competitor_handle, competitor_avatar_url,
+       subscribers, channel_median_views, outlier_score, views_per_sub, baseline_source, discovered_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel_id, video_id) DO UPDATE SET
+       query = excluded.query,
+       views = excluded.views,
+       subscribers = excluded.subscribers,
+       channel_median_views = excluded.channel_median_views,
+       outlier_score = excluded.outlier_score,
+       views_per_sub = excluded.views_per_sub,
+       baseline_source = excluded.baseline_source,
+       discovered_at = excluded.discovered_at`
+  );
+  let count = 0;
+  for (const it of items) {
+    if (!it?.videoId) continue;
+    stmt.run(
+      scopeId,
+      String(it.videoId),
+      String(query || it.query || ''),
+      String(it.title || ''),
+      String(it.thumbnailUrl || ''),
+      String(it.publishedAt || ''),
+      String(it.duration || '00:00'),
+      Number(it.durationSeconds || 0),
+      Number(it.views || 0),
+      String(it.channelId || ''),
+      String(it.channelTitle || ''),
+      String(it.channelHandle || ''),
+      String(it.channelAvatarUrl || ''),
+      Number(it.subscribers || 0),
+      Number(it.channelMedianViews || 0),
+      Number(it.outlierScore || 0),
+      Number(it.viewsPerSub || 0),
+      String(it.baselineSource || 'views-per-sub'),
+      nowIso
+    );
+    count += 1;
+  }
+  return count;
+}
+
+export function listDiscoveredOutliers(channelId = '__discover__', limit = 20) {
+  const scopeId = String(channelId || '__discover__');
+  let rows = db
+    .prepare(
+      `SELECT * FROM discovered_outliers
+       WHERE channel_id = ?
+       ORDER BY outlier_score DESC, views_per_sub DESC
+       LIMIT ?`
+    )
+    .all(scopeId, Math.max(1, Math.min(50, Number(limit) || 20)));
+  if (rows.length === 0 && scopeId !== '__discover__') {
+    rows = db
+      .prepare(
+        `SELECT * FROM discovered_outliers
+         WHERE channel_id = '__discover__'
+         ORDER BY outlier_score DESC, views_per_sub DESC
+         LIMIT ?`
+      )
+      .all(Math.max(1, Math.min(50, Number(limit) || 20)));
+  }
+  return rows.map((r) => ({
+    videoId: r.video_id,
+    query: r.query,
+    title: r.title,
+    thumbnailUrl: r.thumbnail_url,
+    publishedAt: r.published_at,
+    duration: r.duration,
+    durationSeconds: Number(r.duration_seconds || 0),
+    views: Number(r.views || 0),
+    channelId: r.competitor_channel_id,
+    channelTitle: r.competitor_title,
+    channelHandle: r.competitor_handle,
+    channelAvatarUrl: r.competitor_avatar_url,
+    subscribers: Number(r.subscribers || 0),
+    channelMedianViews: Number(r.channel_median_views || 0),
+    outlierScore: Number(r.outlier_score || 0),
+    viewsPerSub: Number(r.views_per_sub || 0),
+    baselineSource: r.baseline_source,
+    discoveredAt: r.discovered_at
+  }));
 }

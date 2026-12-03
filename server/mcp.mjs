@@ -18,7 +18,8 @@ import {
   computeTrueVphMap,
   listPackagingChanges,
   getStudioMetricsMap,
-  listStudioCsvVideos
+  listStudioCsvVideos,
+  listDiscoveredOutliers
 } from './db.mjs';
 import { fetchYouTubeSuggestions } from './youtube-live.mjs';
 import { fetchRealYouTubeTranscript, analyzeRetentionDropoffs } from './transcripts.mjs';
@@ -305,7 +306,8 @@ export async function callMcpTool(name, args = {}) {
       outliers: outliers.map((o) => ({
         ...o,
         trueVph: vphMap[o.videoId]?.vph ?? null
-      }))
+      })),
+      discoveredHiddenOutliers: listDiscoveredOutliers(channelId, limit)
     });
   }
 

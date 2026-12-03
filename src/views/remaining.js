@@ -1043,12 +1043,28 @@ export function renderChangeHistoryView() {
                   eyebrow: `${chg.scope.toUpperCase()} · ${chg.field.toUpperCase()} · ${new Date(chg.detectedAt).toLocaleString()}`,
                   verdict: { status: 'fix', text: `${Number(chg.viewsAtChange || 0).toLocaleString('en-US')} views` },
                   title: chg.videoId,
-                  bodyHtml: `
-                    <div class="yx-diff-box">
-                      <div class="yx-diff-before"><strong>Old:</strong> ${sanitizeText(chg.oldValue)}</div>
-                      <div class="yx-diff-after"><strong>New:</strong> ${sanitizeText(chg.newValue)}</div>
-                    </div>
-                  `
+                  bodyHtml:
+                    chg.field === 'thumbnail' &&
+                    String(chg.oldValue || '').startsWith('/api/thumb-archive/') &&
+                    String(chg.newValue || '').startsWith('/api/thumb-archive/')
+                      ? `
+                        <div class="yx-grid-2" style="gap:8px;margin-top:8px">
+                          <div>
+                            <div class="yx-text-muted" style="font-size:12px;margin-bottom:4px">Before Thumbnail</div>
+                            <img src="${sanitizeText(chg.oldValue)}" alt="Previous thumbnail" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px" />
+                          </div>
+                          <div>
+                            <div class="yx-text-muted" style="font-size:12px;margin-bottom:4px">After Thumbnail</div>
+                            <img src="${sanitizeText(chg.newValue)}" alt="New thumbnail" style="width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px" />
+                          </div>
+                        </div>
+                      `
+                      : `
+                        <div class="yx-diff-box">
+                          <div class="yx-diff-before"><strong>Old:</strong> ${sanitizeText(chg.oldValue)}</div>
+                          <div class="yx-diff-after"><strong>New:</strong> ${sanitizeText(chg.newValue)}</div>
+                        </div>
+                      `
                 })
               )
               .join('')}

@@ -27,6 +27,9 @@ import {
   importNichePack,
   runLocalShortsClip,
   importYouTubeStudioCsv,
+  syncCompetitorsRss,
+  fetchDiscoveredOutliers,
+  discoverHiddenOutliersLive,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -56,7 +59,7 @@ import {
   renderEarningsView
 } from './views/analytics.js';
 import { renderKeywordsView } from './views/keywords.js';
-import { renderOutliersView, renderTrendingView } from './views/outliers.js';
+import { HiddenDiscoveryState, renderOutliersView, renderTrendingView } from './views/outliers.js';
 import { renderDailyIdeasView } from './views/ideas.js';
 import { CoachViewState, renderAiCoachView } from './views/coach.js';
 import { renderCompetitorsView, renderSimilarChannelsView } from './views/competitors.js';
@@ -886,7 +889,13 @@ async function loadDataForRoute(routeId, { force = false } = {}) {
     await CompetitorIntelligenceAdapter.fetchCompetitors({ force });
     if (AppState.currentRouteId === 'competitors') renderCanvas();
   } else if (routeId === 'outliers') {
-    await OutlierAndTrendingAdapter.fetchOutliers({ force });
+    const [, discRes] = await Promise.all([
+      OutlierAndTrendingAdapter.fetchOutliers({ force }),
+      fetchDiscoveredOutliers()
+    ]);
+    if (discRes?.ok && Array.isArray(discRes.items)) {
+      HiddenDiscoveryState.items = discRes.items;
+    }
     if (AppState.currentRouteId === 'outliers') renderCanvas();
   } else if (routeId === 'trending') {
     await OutlierAndTrendingAdapter.fetchTrending({ force });
@@ -1343,6 +1352,32 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === 'yx-discover-outliers-form') {
+      e.preventDefault();
+      const q = document.getElementById('yx-discover-query')?.value?.trim() || '';
+      const maxSubs = Number(document.getElementById('yx-discover-max-subs')?.value ?? 100000);
+      if (!q) {
+        HiddenDiscoveryState.error = 'Enter a niche topic to discover hidden outliers.';
+        renderCanvas();
+        return;
+      }
+      HiddenDiscoveryState.query = q;
+      HiddenDiscoveryState.maxSubscribers = maxSubs;
+      HiddenDiscoveryState.loading = true;
+      HiddenDiscoveryState.error = '';
+      renderCanvas();
+      const res = await discoverHiddenOutliersLive({ query: q, maxSubscribers: maxSubs });
+      HiddenDiscoveryState.loading = false;
+      if (res.ok) {
+        HiddenDiscoveryState.items = Array.isArray(res.items) ? res.items : [];
+        showToast(`Found ${HiddenDiscoveryState.items.length} hidden outliers for "${q}"`);
+      } else {
+        HiddenDiscoveryState.error = res.error || 'Discovery failed.';
+      }
+      renderCanvas();
+      return;
+    }
+
     if (e.target.id === 'yx-coach-form') {
       e.preventDefault();
       const input = document.getElementById('yx-coach-input');
@@ -1741,6 +1776,31 @@ function bindEvents() {
         });
       }
       renderCanvas();
+      return;
+    }
+
+    if (action === 'comp-rss-sync') {
+      showToast('Polling competitor RSS feeds (0 API quota units)...');
+      const res = await syncCompetitorsRss();
+      if (res.ok) {
+        await OutlierAndTrendingAdapter.fetchOutliers({ force: true });
+        renderCanvas();
+        showToast(
+          `RSS Sync: ${res.channelsPolled} channels, ${res.videosSynced} videos, ${res.changesDetected} packaging changes (0 quota)`
+        );
+      } else {
+        showToast(res.error || 'RSS sync failed');
+      }
+      return;
+    }
+
+    if (action === 'discover-track-channel' && payload) {
+      const res = await CompetitorIntelligenceAdapter.addCompetitorLive(payload);
+      if (res.ok) {
+        showToast(`Now tracking ${res.entry?.handle || payload} in Competitors`);
+      } else {
+        showToast(res.error || 'Could not track channel');
+      }
       return;
     }
 

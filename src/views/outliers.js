@@ -14,6 +14,14 @@ import {
 } from '../providers/live-adapters.js';
 import { sanitizeText } from '../utils/sanitize.js';
 
+export const HiddenDiscoveryState = {
+  query: '',
+  maxSubscribers: 100000,
+  loading: false,
+  error: '',
+  items: []
+};
+
 export function renderOutliersView() {
   if (OutlierAndTrendingAdapter.outliersLoading && OutlierAndTrendingAdapter.outliers.length === 0) {
     return Skeleton({ lines: 4, cards: 3 });
@@ -22,6 +30,7 @@ export function renderOutliersView() {
   const ch = ProviderState.selectedChannel;
   const formatProfile = ch?.formatProfile || 'longform';
   const items = OutlierAndTrendingAdapter.getOutliers();
+  const discovered = Array.isArray(HiddenDiscoveryState.items) ? HiddenDiscoveryState.items : [];
 
   return `
     <div class="yx-view-stack">
@@ -29,20 +38,112 @@ export function renderOutliersView() {
         <div>
           <h1 class="yx-page-title">Outliers</h1>
           <p class="yx-page-sub">
-            Top 20 over 90 days vs each channel's 30-video median${formatProfile === 'shorts' ? ' (≤180s Shorts)' : ''}.
+            Discover hidden breakout videos from small channels in any niche + track your competitor outliers${formatProfile === 'shorts' ? ' (≤180s Shorts)' : ''}.
           </p>
         </div>
         <div class="yx-header-meta">
           <button
             type="button"
-            class="yx-btn-primary"
+            class="yx-btn-ghost"
             data-action="outliers-refresh"
             ${OutlierAndTrendingAdapter.outliersLoading ? 'disabled' : ''}
           >
-            ${OutlierAndTrendingAdapter.outliersLoading ? 'Scanning...' : 'Refresh Outliers'}
+            ${OutlierAndTrendingAdapter.outliersLoading ? 'Scanning...' : 'Refresh Tracked'}
           </button>
         </div>
       </header>
+
+      <section class="yx-card" aria-label="Discover Hidden Niche Outliers">
+        <div class="yx-card-top">
+          <span class="yx-eyebrow">HIDDEN SMALL-CHANNEL OUTLIER DISCOVERY (ANY NICHE)</span>
+          <span class="yx-text-muted">Scores views vs 0-quota RSS rolling median + views/sub</span>
+        </div>
+        <form id="yx-discover-outliers-form" class="yx-row-actions" style="margin-top:10px;gap:10px;flex-wrap:wrap">
+          <input
+            type="text"
+            id="yx-discover-query"
+            class="yx-select"
+            style="flex:1;min-width:220px"
+            placeholder="Enter any niche topic (e.g. woodworking jigs, local ai, indie games, personal finance)..."
+            value="${sanitizeText(HiddenDiscoveryState.query)}"
+          />
+          <select id="yx-discover-max-subs" class="yx-select" aria-label="Max channel subscribers">
+            <option value="10000" ${Number(HiddenDiscoveryState.maxSubscribers) === 10000 ? 'selected' : ''}>≤ 10K subs</option>
+            <option value="25000" ${Number(HiddenDiscoveryState.maxSubscribers) === 25000 ? 'selected' : ''}>≤ 25K subs</option>
+            <option value="100000" ${Number(HiddenDiscoveryState.maxSubscribers) === 100000 ? 'selected' : ''}>≤ 100K subs</option>
+            <option value="0" ${Number(HiddenDiscoveryState.maxSubscribers) === 0 ? 'selected' : ''}>Any size</option>
+          </select>
+          <button type="submit" class="yx-btn-primary" ${HiddenDiscoveryState.loading ? 'disabled' : ''}>
+            ${HiddenDiscoveryState.loading ? 'Discovering...' : 'Discover Outliers'}
+          </button>
+        </form>
+        ${
+          HiddenDiscoveryState.error
+            ? `<p class="yx-field-error" style="margin-top:8px" role="alert">${sanitizeText(HiddenDiscoveryState.error)}</p>`
+            : ''
+        }
+      </section>
+
+      ${
+        discovered.length > 0
+          ? `
+            <section aria-label="Discovered Hidden Outliers">
+              <div class="yx-section-head">
+                <h2 class="yx-section-title">Discovered Hidden Outliers</h2>
+                <span class="yx-text-muted">${discovered.length} breakout videos from small/emerging channels</span>
+              </div>
+              <div class="yx-grid-3">
+                ${discovered
+                  .map((item) => {
+                    const score = Number(item.outlierScore) || 0;
+                    const status = score >= 3.0 ? 'good' : score >= 1.5 ? 'fix' : 'problem';
+                    return Card({
+                      id: `disc-${item.videoId}`,
+                      eyebrow: `${item.channelHandle || item.channelTitle} · ${AnalyticsAdapter.formatCompact(item.subscribers)} subs`,
+                      metric: `${safeFixed(score, 1, '1.0')}×`,
+                      verdict: {
+                        status,
+                        text:
+                          item.baselineSource === 'rss-15-median'
+                            ? `${safeFixed(item.viewsPerSub, 1, '0.0')}× subs`
+                            : 'views/sub'
+                      },
+                      title: item.title,
+                      bodyHtml: `
+                        ${VideoThumbnail({
+                          videoId: item.videoId,
+                          thumbnailUrl: item.thumbnailUrl,
+                          title: item.title,
+                          duration: item.duration,
+                          badge: `${safeFixed(score, 1, '1.0')}×`,
+                          size: 'md'
+                        })}
+                        <div class="yx-channel-cell" style="margin-top:10px">
+                          ${ChannelAvatar({
+                            avatarUrl: item.channelAvatarUrl,
+                            name: item.channelTitle,
+                            handle: item.channelHandle
+                          })}
+                          <div class="yx-video-cell-text">
+                            <strong>${sanitizeText(item.channelTitle)}</strong>
+                            <span class="yx-text-muted">${sanitizeText(safeLocale(item.views, '0'))} views${item.channelMedianViews > 0 ? ` vs ${AnalyticsAdapter.formatCompact(item.channelMedianViews)} median` : ''}</span>
+                          </div>
+                        </div>
+                      `,
+                      primaryAction: {
+                        label: 'Track Channel',
+                        actionId: 'discover-track-channel',
+                        payload: item.channelId || item.channelHandle,
+                        variant: 'ghost'
+                      }
+                    });
+                  })
+                  .join('')}
+              </div>
+            </section>
+          `
+          : ''
+      }
 
       ${
         items.length === 0

@@ -5,6 +5,7 @@ exports/
 .env.local
 .env.*.local
 server/.tokens.enc
+server/.thumb-archive/
 server/*.sqlite
 server/*.sqlite-shm
 server/*.sqlite-wal

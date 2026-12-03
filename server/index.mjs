@@ -34,6 +34,11 @@ import {
   formatAnalyticsCsvExport
 } from './analytics-insights.mjs';
 import {
+  fetchChannelRssFeed,
+  fetchThumbnailFingerprint,
+  discoverHiddenOutliers
+} from './discovery.mjs';
+import {
   CACHE_TTL_MS,
   GLOBAL_DAILY_QUOTA_BUDGET,
   SEARCH_LIST_DAILY_CAP,
@@ -95,7 +100,11 @@ import {
   importNichePackProfileAndKeywords,
   saveStudioCsvImport,
   listStudioCsvVideos,
-  getStudioCsvTotals
+  getStudioCsvTotals,
+  recordThumbnailFingerprint,
+  listThumbnailArchive,
+  saveDiscoveredOutliers,
+  listDiscoveredOutliers
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -127,6 +136,9 @@ const DIST_DIR = path.resolve(rootDir, 'dist');
 const TOKEN_FILE = process.env.YOULYX_TOKEN_FILE
   ? path.resolve(process.env.YOULYX_TOKEN_FILE)
   : path.join(__dirname, '.tokens.enc');
+const THUMB_ARCHIVE_DIR = process.env.YOULYX_THUMB_ARCHIVE_DIR
+  ? path.resolve(process.env.YOULYX_THUMB_ARCHIVE_DIR)
+  : path.join(__dirname, '.thumb-archive');
 fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
 
 const CSP_HEADER = [
@@ -386,6 +398,20 @@ async function runBatchedRichSnapshotsForChannel(channelId) {
     const ownRes = recordRichSnapshots(channelId, ownVids, 'own');
     snapshotsRecorded += ownRes.snapshotsRecorded;
     changesDetected += ownRes.changesDetected;
+    // Byte-hash archive top 8 own thumbnails (0 API quota units) to catch true visual thumbnail swaps
+    for (const v of ownVids.slice(0, 8)) {
+      const fp = await fetchThumbnailFingerprint(v.id || v.videoId, THUMB_ARCHIVE_DIR);
+      if (fp.ok) {
+        const rec = recordThumbnailFingerprint(channelId, {
+          videoId: fp.videoId,
+          scope: 'own',
+          sha256: fp.sha256,
+          fileName: fp.fileName,
+          views: v.viewsNum ?? v.views ?? 0
+        });
+        if (rec.changed) changesDetected += 1;
+      }
+    }
     const median = computeMedianViews(ownVids);
     if (median > 0) {
       upsertChannel({ ...ch, medianViews: median, videoCount: ownVids.length });
@@ -401,6 +427,19 @@ async function runBatchedRichSnapshotsForChannel(channelId) {
     const compRes = recordRichSnapshots(channelId, batchVids, 'competitor');
     snapshotsRecorded += compRes.snapshotsRecorded;
     changesDetected += compRes.changesDetected;
+    for (const v of batchVids.slice(0, 8)) {
+      const fp = await fetchThumbnailFingerprint(v.id || v.videoId, THUMB_ARCHIVE_DIR);
+      if (fp.ok) {
+        const rec = recordThumbnailFingerprint(channelId, {
+          videoId: fp.videoId,
+          scope: 'competitor',
+          sha256: fp.sha256,
+          fileName: fp.fileName,
+          views: v.viewsNum ?? v.views ?? 0
+        });
+        if (rec.changed) changesDetected += 1;
+      }
+    }
   }
 
   return { ok: true, channelId, snapshotsRecorded, changesDetected };
@@ -1948,6 +1987,133 @@ const server = http.createServer(async (req, res) => {
       'Cache-Control': 'no-store'
     });
     return res.end(csv);
+  }
+
+  // 2q. Serve Locally Archived Thumbnail Snapshots (strict filename regex, zero traversal)
+  if (req.method === 'GET' && url.pathname.startsWith('/api/thumb-archive/')) {
+    const fileName = url.pathname.slice('/api/thumb-archive/'.length);
+    if (!/^[A-Za-z0-9_-]{6,20}-[a-f0-9]{12}\.jpg$/.test(fileName)) {
+      return sendJson(res, 404, { error: 'Not found' });
+    }
+    const targetPath = path.join(THUMB_ARCHIVE_DIR, fileName);
+    if (!targetPath.startsWith(`${THUMB_ARCHIVE_DIR}${path.sep}`) || !fs.existsSync(targetPath)) {
+      return sendJson(res, 404, { error: 'Not found' });
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'public, max-age=31536000, immutable'
+    });
+    return fs.createReadStream(targetPath).pipe(res);
+  }
+
+  // 2r. Zero-Quota YouTube RSS Competitor Sync (0 API quota units!)
+  if (req.method === 'POST' && url.pathname === '/api/competitors/rss-sync') {
+    const channelId = getSelectedChannelId();
+    if (!channelId) {
+      return sendJson(res, 400, { ok: false, error: 'Connect a channel first.' });
+    }
+    const nicheList = listNicheChannels(channelId);
+    if (nicheList.length === 0) {
+      return sendJson(res, 400, { ok: false, error: 'Add competitor channels first.' });
+    }
+    let channelsPolled = 0;
+    let videosSynced = 0;
+    let changesDetected = 0;
+
+    for (const comp of nicheList.slice(0, 25)) {
+      const rss = await fetchChannelRssFeed(comp.competitorChannelId);
+      if (!rss.ok || rss.entries.length === 0) continue;
+      channelsPolled += 1;
+      const rssMedian = computeMedianViews(rss.entries);
+      const effectiveMedian = Math.max(comp.medianViews || 0, rssMedian);
+      upsertNicheChannel(
+        channelId,
+        {
+          ...comp,
+          medianViews: effectiveMedian
+        },
+        rss.entries
+      );
+      const snap = recordRichSnapshots(channelId, rss.entries, 'competitor');
+      videosSynced += rss.entries.length;
+      changesDetected += snap.changesDetected;
+      // Archive thumbnail fingerprint of newest upload per competitor (0 API units)
+      const newest = rss.entries[0];
+      if (newest?.videoId) {
+        const fp = await fetchThumbnailFingerprint(newest.videoId, THUMB_ARCHIVE_DIR);
+        if (fp.ok) {
+          const rec = recordThumbnailFingerprint(channelId, {
+            videoId: fp.videoId,
+            scope: 'competitor',
+            sha256: fp.sha256,
+            fileName: fp.fileName,
+            views: newest.views || 0
+          });
+          if (rec.changed) changesDetected += 1;
+        }
+      }
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      quotaCost: 0,
+      channelsPolled,
+      videosSynced,
+      changesDetected,
+      outliers: getStoredOutliers(channelId, getChannel(channelId)?.formatProfile || 'longform')
+    });
+  }
+
+  // 2s. Hidden Small-Channel Outlier Discovery (supports OAuth OR YOULYX_YOUTUBE_API_KEY)
+  if (req.method === 'GET' && url.pathname === '/api/outliers/discover') {
+    const channelId = getSelectedChannelId() || '__discover__';
+    return sendJson(res, 200, {
+      ok: true,
+      items: listDiscoveredOutliers(channelId, 20)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/outliers/discover') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const query = String(body.query || '').trim();
+    const maxSubscribers = Math.max(0, Number(body.maxSubscribers ?? 100_000) || 0);
+    const days = Math.max(7, Math.min(365, Number(body.days || 180)));
+    const activeCtx = await resolveActiveChannelContext(url);
+    const apiKey = String(process.env.YOULYX_YOUTUBE_API_KEY || '').trim();
+    const scopeId = activeCtx.channelId || '__discover__';
+
+    if (!activeCtx.token && !apiKey) {
+      return sendJson(res, 401, {
+        ok: false,
+        error: 'Connect Google OAuth in Settings or set YOULYX_YOUTUBE_API_KEY in .env.'
+      });
+    }
+
+    try {
+      assertQuotaAvailable(102, { isSearchList: true });
+      const recorder = makeQuotaRecorder(activeCtx.channelId || '');
+      const discovered = await discoverHiddenOutliers({
+        query,
+        maxSubscribers,
+        days,
+        formatProfile: activeCtx.channel?.formatProfile || 'longform',
+        accessToken: activeCtx.token || '',
+        apiKey,
+        recordQuota: recorder
+      });
+      saveDiscoveredOutliers(scopeId, discovered.query, discovered.items);
+      return sendJson(res, 200, {
+        ok: true,
+        ...discovered,
+        savedItems: listDiscoveredOutliers(scopeId, 20)
+      });
+    } catch (err) {
+      return sendJson(res, Number(err?.status || 500), {
+        ok: false,
+        error: String(err?.message || 'Hidden outlier discovery failed.')
+      });
+    }
   }
 
   // 0a. Multi-Channel Selection (remembered in server config, not in URL)
