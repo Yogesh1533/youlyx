@@ -111,7 +111,11 @@ import {
   saveDiscoveredOutliers,
   listDiscoveredOutliers,
   recordKeywordRank,
-  listKeywordRankHistory
+  listKeywordRankHistory,
+  createAbExperiment,
+  listAbExperiments,
+  updateAbExperiment,
+  deleteAbExperiment
 } from './db.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1290,6 +1294,69 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // 13c. Batched In-Feed Outlier & VPH Scores for YouTube Homepage / Search / Channel Grids (0 API units!)
+    if (req.method === 'POST' && url.pathname === '/api/ext/feed-scores') {
+      const activeChannelId = getSelectedChannelId();
+      const activeChannel = getChannel(activeChannelId);
+      const body = await readJsonBody(req).catch(() => ({}));
+      const items = Array.isArray(body.items) ? body.items.slice(0, 60) : [];
+
+      const trackedOutliers = activeChannelId
+        ? getStoredOutliers(activeChannelId, activeChannel?.formatProfile || 'longform')
+        : [];
+      const discovered = listDiscoveredOutliers(activeChannelId || '__discover__', 50);
+      const nicheChannels = activeChannelId ? listNicheChannels(activeChannelId) : [];
+      const vphMap = activeChannelId ? computeTrueVphMap(activeChannelId) : {};
+
+      const outlierByVid = new Map();
+      for (const o of [...trackedOutliers, ...discovered]) {
+        if (o.videoId && !outlierByVid.has(o.videoId)) outlierByVid.set(o.videoId, o);
+      }
+      const medianByHandle = new Map();
+      for (const nc of nicheChannels) {
+        if (nc.handle && nc.medianViews > 0) medianByHandle.set(nc.handle.toLowerCase(), nc.medianViews);
+        if (nc.title && nc.medianViews > 0) medianByHandle.set(nc.title.toLowerCase(), nc.medianViews);
+      }
+
+      const scores = {};
+      for (const item of items) {
+        const vid = String(item?.videoId || '').trim();
+        if (!vid) continue;
+        const views = Number(item?.views || 0);
+        const chKey = String(item?.channelHandle || '').trim().toLowerCase();
+        const trueVph = vphMap[vid]?.vph ?? null;
+
+        const exact = outlierByVid.get(vid);
+        if (exact && Number(exact.outlierScore) > 0) {
+          const s = Number(exact.outlierScore);
+          scores[vid] = {
+            outlierScore: s,
+            label: `${s.toFixed(1)}×`,
+            status: s >= 2.0 ? 'good' : s >= 1.2 ? 'fix' : 'problem',
+            trueVph,
+            source: 'tracked'
+          };
+          continue;
+        }
+
+        const compMedian = chKey ? medianByHandle.get(chKey) : 0;
+        const baseline = compMedian || activeChannel?.medianViews || 0;
+        if (views > 0 && baseline > 0) {
+          const s = Number((views / baseline).toFixed(1));
+          scores[vid] = {
+            outlierScore: s,
+            label: `${s.toFixed(1)}×`,
+            status: s >= 2.0 ? 'good' : s >= 1.0 ? 'fix' : 'problem',
+            trueVph,
+            source: compMedian ? 'competitor-median' : 'channel-median'
+          };
+        }
+      }
+
+      res.writeHead(200, extCorsHeaders);
+      return res.end(JSON.stringify({ ok: true, scores }));
+    }
+
     const activeChannelId = getSelectedChannelId();
     const activeChannel = getChannel(activeChannelId);
     const videoId = String(url.searchParams.get('videoId') || '').trim();
@@ -2186,6 +2253,104 @@ const server = http.createServer(async (req, res) => {
         error: String(err?.message || 'Search rank check failed.')
       });
     }
+  }
+
+  // 2v. Real SQLite A/B Packaging Experiments (Title/Thumbnail Split & Studio 3-Way Tracking)
+  if (req.method === 'GET' && url.pathname === '/api/ab-tests') {
+    const scopeId = getSelectedChannelId() || '__ab__';
+    const vphMap = scopeId !== '__ab__' ? computeTrueVphMap(scopeId) : {};
+    const studioMap = scopeId !== '__ab__' ? getStudioMetricsMap(scopeId) : {};
+    const experiments = listAbExperiments(scopeId, 40).map((e) => ({
+      ...e,
+      liveVph: vphMap[e.videoId]?.vph ?? null,
+      liveStudioCtr: studioMap[e.videoId]?.ctrPct ?? null
+    }));
+    return sendJson(res, 200, {
+      ok: true,
+      writeModeEnabled: isWriteModeEnabled(),
+      experiments
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/ab-tests') {
+    const scopeId = getSelectedChannelId() || '__ab__';
+    const body = await readJsonBody(req).catch(() => ({}));
+    const created = createAbExperiment(scopeId, body);
+    if (!created) {
+      return sendJson(res, 400, {
+        ok: false,
+        error: 'Provide videoId, Variant A, and Variant B labels to create an experiment.'
+      });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      experiment: created,
+      experiments: listAbExperiments(scopeId, 40)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/ab-tests/update') {
+    const scopeId = getSelectedChannelId() || '__ab__';
+    const body = await readJsonBody(req).catch(() => ({}));
+    const id = Number(body.id || 0);
+    const updated = updateAbExperiment(scopeId, id, body);
+    if (!updated) {
+      return sendJson(res, 404, { ok: false, error: 'A/B experiment not found.' });
+    }
+
+    let pushedTitle = false;
+    if (body.pushLiveTitle && isWriteModeEnabled() && scopeId !== '__ab__') {
+      const targetKey = body.winner || updated.activeVariant;
+      const targetTitle =
+        targetKey === 'B'
+          ? updated.variantBLabel
+          : targetKey === 'C'
+            ? updated.variantCLabel
+            : updated.variantALabel;
+      if (targetTitle) {
+        try {
+          const token = await getValidAccessTokenForChannel(scopeId);
+          if (token) {
+            assertQuotaAvailable(51);
+            const recorder = makeQuotaRecorder(scopeId);
+            const liveUpd = await updateYouTubeVideoMetadata(
+              token,
+              { videoId: updated.videoId, title: targetTitle },
+              recorder
+            );
+            recordMetadataChange(scopeId, {
+              videoId: updated.videoId,
+              videoTitle: liveUpd.after.title,
+              field: `A/B Variant ${targetKey}`,
+              before: liveUpd.before,
+              after: liveUpd.after,
+              pushedLive: true
+            });
+            clearChannelCache(scopeId);
+            pushedTitle = true;
+          }
+        } catch {
+          // Keep SQLite experiment update even if live push fails
+        }
+      }
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      pushedTitle,
+      experiment: updated,
+      experiments: listAbExperiments(scopeId, 40)
+    });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/ab-tests/delete') {
+    const scopeId = getSelectedChannelId() || '__ab__';
+    const body = await readJsonBody(req).catch(() => ({}));
+    const deleted = deleteAbExperiment(scopeId, Number(body.id || 0));
+    return sendJson(res, 200, {
+      ok: deleted,
+      experiments: listAbExperiments(scopeId, 40)
+    });
   }
 
   // 0a. Multi-Channel Selection (remembered in server config, not in URL)

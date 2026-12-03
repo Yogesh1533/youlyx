@@ -266,4 +266,79 @@ test('security hardening blocks sensitive files, bad origins, and invalid OAuth 
   const ranksJson = await ranksRes.json();
   assert.equal(ranksJson.ok, true);
   assert.ok(Array.isArray(ranksJson.ranks));
+
+  // Step 4: Chrome Extension batched in-feed outlier scoring (401 unauth + 200 paired)
+  const unauthFeedRes = await fetch(`${baseUrl}/api/ext/feed-scores`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [{ videoId: 'feed_vid_1', views: 50000 }] })
+  });
+  assert.equal(unauthFeedRes.status, 401);
+
+  const cfgRes = await fetch(`${baseUrl}/api/settings/config`);
+  const cfgJson = await cfgRes.json();
+  const extTok = cfgJson.extension.token;
+
+  const authFeedRes = await fetch(`${baseUrl}/api/ext/feed-scores`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Youlyx-Token': extTok,
+      Origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    },
+    body: JSON.stringify({ items: [{ videoId: 'feed_vid_1', views: 50000 }] })
+  });
+  assert.equal(authFeedRes.status, 200);
+  const authFeedJson = await authFeedRes.json();
+  assert.equal(authFeedJson.ok, true);
+  assert.equal(typeof authFeedJson.scores, 'object');
+
+  // Step 4: Real SQLite A/B Packaging Experiments CRUD
+  const createAbRes = await fetch(`${baseUrl}/api/ab-tests`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({
+      videoId: 'csv_v1',
+      videoTitle: 'Great Retention Hidden Gem',
+      testType: 'title-split',
+      variantALabel: 'Original Title A',
+      variantBLabel: 'Curiosity Title B'
+    })
+  });
+  assert.equal(createAbRes.status, 200);
+  const createAbJson = await createAbRes.json();
+  assert.equal(createAbJson.ok, true);
+  assert.ok(createAbJson.experiment?.id);
+
+  const updAbRes = await fetch(`${baseUrl}/api/ab-tests/update`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({
+      id: createAbJson.experiment.id,
+      aCtr: 3.0,
+      bCtr: 5.4,
+      winner: 'B',
+      status: 'completed'
+    })
+  });
+  assert.equal(updAbRes.status, 200);
+  const updAbJson = await updAbRes.json();
+  assert.equal(updAbJson.ok, true);
+  assert.equal(updAbJson.experiment.lift.leader, 'B');
+  assert.equal(updAbJson.experiment.lift.liftPct, 80);
+
+  const listAbRes = await fetch(`${baseUrl}/api/ab-tests`);
+  assert.equal(listAbRes.status, 200);
+  const listAbJson = await listAbRes.json();
+  assert.equal(listAbJson.ok, true);
+  assert.ok(listAbJson.experiments.some((e) => e.id === createAbJson.experiment.id));
+
+  const delAbRes = await fetch(`${baseUrl}/api/ab-tests/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ id: createAbJson.experiment.id })
+  });
+  assert.equal(delAbRes.status, 200);
+  const delAbJson = await delAbRes.json();
+  assert.equal(delAbJson.ok, true);
 });

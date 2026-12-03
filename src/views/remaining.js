@@ -32,6 +32,9 @@ export const RemainingState = {
   },
   abTests: {
     filter: 'All',
+    writeModeEnabled: false,
+    loading: false,
+    error: '',
     items: []
   },
   chapters: {
@@ -536,30 +539,276 @@ export function renderStudioView() {
 }
 
 /**
- * 3. A/B Tests View (Zero fabricated "82%" or fake tests)
+ * 3. A/B Packaging Experiments View (Real SQLite-backed title/thumbnail split & Studio 3-way tracker)
  */
 export function renderAbTestsView() {
   const ab = RemainingState.abTests;
-  if (ab.items.length === 0) {
-    return `
-      <div class="yx-view-stack">
-        <header class="yx-page-header">
-          <div>
-            <h1 class="yx-page-title">A/B Tests</h1>
-            <p class="yx-page-sub">Compare title and thumbnail experiments on your videos.</p>
-          </div>
-        </header>
-        ${EmptyState({
-          line: 'No A/B tests available.',
-          providerNote: 'Requires a YouTube experiments data provider.',
-          actionLabel: 'Open Settings',
-          actionId: 'go-settings'
-        })}
-      </div>
-    `;
-  }
+  const videos =
+    Array.isArray(ProviderState.today?.videos) && ProviderState.today.videos.length > 0
+      ? ProviderState.today.videos
+      : STEP10_VIDEOS;
 
-  return '';
+  const filterPills = ['All', 'running', 'completed']
+    .map((f) => {
+      const label = f === 'All' ? 'All' : f === 'running' ? 'Running' : 'Completed';
+      return `
+        <button
+          type="button"
+          class="yx-seg-btn ${ab.filter === f ? 'is-active' : ''}"
+          data-action="ab-filter"
+          data-payload="${sanitizeText(f)}"
+        >
+          ${sanitizeText(label)}
+        </button>
+      `;
+    })
+    .join('');
+
+  const videoSelectHtml =
+    videos.length > 0
+      ? `
+        <select id="yx-ab-video" class="yx-select" aria-label="Select video for A/B experiment">
+          ${videos
+            .map(
+              (v) =>
+                `<option value="${sanitizeText(v.id)}" data-title="${sanitizeText(v.title)}">${sanitizeText(v.title)}</option>`
+            )
+            .join('')}
+        </select>
+      `
+      : `
+        <input
+          type="text"
+          id="yx-ab-video"
+          class="yx-kw-input"
+          placeholder="Video ID (e.g. dQw4w9WgXcQ)"
+          required
+        />
+      `;
+
+  const items = Array.isArray(ab.items) ? ab.items : [];
+  const filtered = items.filter((item) => ab.filter === 'All' || item.status === ab.filter);
+
+  const testTypeLabels = {
+    'title-split': 'Time-Split Title Test',
+    'studio-3way': 'YouTube Studio 3-Way Test',
+    'thumbnail-split': 'Thumbnail Split Test'
+  };
+
+  const cardsHtml =
+    filtered.length === 0
+      ? EmptyState({
+          line: 'No A/B packaging experiments logged yet.',
+          providerNote:
+            'Create a 2-way time-split or 3-way YouTube Studio Test & Compare experiment above to track real CTR & VPH lift in SQLite.'
+        })
+      : filtered
+          .map((exp) => {
+            const variants = [
+              { key: 'A', label: exp.variantALabel, ctr: exp.aCtr, vph: exp.aVph },
+              { key: 'B', label: exp.variantBLabel, ctr: exp.bCtr, vph: exp.bVph },
+              ...(exp.variantCLabel
+                ? [{ key: 'C', label: exp.variantCLabel, ctr: exp.cCtr, vph: exp.cVph }]
+                : [])
+            ];
+
+            const lift = exp.lift || { leader: '', liftPct: 0, basis: 'pending', summary: '' };
+            const statusVerdict =
+              exp.winner
+                ? { status: 'good', text: `Winner: Variant ${exp.winner}` }
+                : lift.leader && lift.liftPct > 0
+                  ? { status: 'good', text: `${lift.leader} +${lift.liftPct}% (${lift.basis.toUpperCase()})` }
+                  : { status: 'info', text: exp.status === 'completed' ? 'Completed' : 'Running' };
+
+            const nextSwapKey =
+              exp.activeVariant === 'A'
+                ? 'B'
+                : exp.activeVariant === 'B' && exp.variantCLabel
+                  ? 'C'
+                  : 'A';
+
+            const variantRowsHtml = variants
+              .map((v) => {
+                const isActive = exp.activeVariant === v.key;
+                const isWinner = exp.winner === v.key;
+                return `
+                  <div class="yx-card" style="padding:12px;background:var(--yx-elevated)">
+                    <div class="yx-card-header" style="margin-bottom:8px">
+                      <span class="yx-card-eyebrow">
+                        Variant ${sanitizeText(v.key)}${isActive ? ' · Active' : ''}${isWinner ? ' · Winner' : ''}
+                      </span>
+                    </div>
+                    <p style="margin:0 0 10px;font-weight:600;font-size:14px">${sanitizeText(v.label)}</p>
+                    <div class="yx-grid-2" style="gap:8px">
+                      <label class="yx-video-cell-text">
+                        <span class="yx-text-muted">CTR (%)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max="100"
+                          class="yx-kw-input"
+                          data-ab-input="${sanitizeText(String(exp.id))}:${sanitizeText(v.key.toLowerCase())}Ctr"
+                          value="${sanitizeText(String(v.ctr ?? 0))}"
+                        />
+                      </label>
+                      <label class="yx-video-cell-text">
+                        <span class="yx-text-muted">VPH</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min="0"
+                          class="yx-kw-input"
+                          data-ab-input="${sanitizeText(String(exp.id))}:${sanitizeText(v.key.toLowerCase())}Vph"
+                          value="${sanitizeText(String(v.vph ?? 0))}"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('');
+
+            const liveSyncLine =
+              exp.liveStudioCtr || exp.liveVph
+                ? `<p class="yx-text-muted" style="margin:6px 0 0;font-size:12px">Live telemetry: ${
+                    exp.liveStudioCtr ? `${sanitizeText(String(exp.liveStudioCtr))}% Studio CTR` : ''
+                  }${exp.liveStudioCtr && exp.liveVph ? ' · ' : ''}${
+                    exp.liveVph ? `${sanitizeText(Number(exp.liveVph).toLocaleString('en-US'))} VPH` : ''
+                  }</p>`
+                : '';
+
+            const winnerKey = exp.winner || lift.leader || exp.activeVariant || 'A';
+
+            return `
+              <article class="yx-card" data-ab-card="${sanitizeText(String(exp.id))}">
+                <div class="yx-card-header">
+                  <div>
+                    <span class="yx-card-eyebrow">
+                      ${sanitizeText(testTypeLabels[exp.testType] || exp.testType)} · ${sanitizeText(exp.videoId)}
+                    </span>
+                    <h2 class="yx-card-title" style="margin-top:4px">${sanitizeText(exp.videoTitle || exp.videoId)}</h2>
+                  </div>
+                  ${VerdictBadge(statusVerdict)}
+                </div>
+                <p class="yx-text-muted" style="margin:0 0 12px">${sanitizeText(lift.summary)}</p>
+                ${liveSyncLine}
+                <div class="yx-grid-3" style="margin:12px 0;gap:10px">
+                  ${variantRowsHtml}
+                </div>
+                ${
+                  exp.notes
+                    ? `<p class="yx-text-muted" style="margin:0 0 12px;font-size:13px">Notes: ${sanitizeText(exp.notes)}</p>`
+                    : ''
+                }
+                <div class="yx-row-actions" style="flex-wrap:wrap;gap:8px">
+                  <button
+                    type="button"
+                    class="yx-btn-ghost"
+                    data-action="ab-save-metrics"
+                    data-payload="${sanitizeText(String(exp.id))}"
+                  >
+                    Save Metrics
+                  </button>
+                  <button
+                    type="button"
+                    class="yx-btn-ghost"
+                    data-action="ab-swap-variant"
+                    data-payload="${sanitizeText(String(exp.id))}:${sanitizeText(nextSwapKey)}"
+                  >
+                    Swap Active to ${sanitizeText(nextSwapKey)}${ab.writeModeEnabled ? ' & Push Title' : ''}
+                  </button>
+                  <button
+                    type="button"
+                    class="yx-btn-ghost"
+                    data-action="ab-declare-winner"
+                    data-payload="${sanitizeText(String(exp.id))}:${sanitizeText(winnerKey)}"
+                  >
+                    Declare Variant ${sanitizeText(winnerKey)} Winner${ab.writeModeEnabled ? ' & Apply Live' : ''}
+                  </button>
+                  <button
+                    type="button"
+                    class="yx-btn-ghost"
+                    data-action="ab-delete"
+                    data-payload="${sanitizeText(String(exp.id))}"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </article>
+            `;
+          })
+          .join('');
+
+  return `
+    <div class="yx-view-stack">
+      <header class="yx-page-header">
+        <div>
+          <h1 class="yx-page-title">A/B Packaging Experiments</h1>
+          <p class="yx-page-sub">
+            Track real 2-way title/thumbnail time-splits and YouTube Studio 3-way Test &amp; Compare experiments with deterministic CTR &amp; VPH lift.
+          </p>
+        </div>
+        <div class="yx-header-meta">
+          <div class="yx-seg-group" role="group" aria-label="Experiment status filter">${filterPills}</div>
+        </div>
+      </header>
+
+      <section class="yx-card" aria-label="Create A/B Experiment">
+        <div class="yx-card-header">
+          <span class="yx-card-eyebrow">New Packaging Experiment</span>
+          ${VerdictBadge({
+            status: ab.writeModeEnabled ? 'good' : 'info',
+            text: ab.writeModeEnabled ? 'Write Mode Active (1-click Title Push)' : 'Local SQLite Tracker (Read-Only)'
+          })}
+        </div>
+        <form id="yx-ab-create-form" class="yx-view-stack" style="gap:10px">
+          <div class="yx-grid-2" style="gap:10px">
+            <label class="yx-video-cell-text">
+              <span class="yx-text-muted">Video</span>
+              ${videoSelectHtml}
+            </label>
+            <label class="yx-video-cell-text">
+              <span class="yx-text-muted">Experiment Type</span>
+              <select id="yx-ab-type" class="yx-select">
+                <option value="title-split">Time-Split Title Test (24h/48h)</option>
+                <option value="studio-3way">YouTube Studio 3-Way Test &amp; Compare</option>
+                <option value="thumbnail-split">Thumbnail Packaging Split</option>
+              </select>
+            </label>
+          </div>
+          <div class="yx-grid-3" style="gap:10px">
+            <label class="yx-video-cell-text">
+              <span class="yx-text-muted">Variant A (Control)</span>
+              <input type="text" id="yx-ab-var-a" class="yx-kw-input" placeholder="Original title or thumbnail angle" required />
+            </label>
+            <label class="yx-video-cell-text">
+              <span class="yx-text-muted">Variant B (Challenger)</span>
+              <input type="text" id="yx-ab-var-b" class="yx-kw-input" placeholder="Curiosity gap or contrast variant" required />
+            </label>
+            <label class="yx-video-cell-text">
+              <span class="yx-text-muted">Variant C (Optional 3-Way)</span>
+              <input type="text" id="yx-ab-var-c" class="yx-kw-input" placeholder="Optional 3rd Studio test variant" />
+            </label>
+          </div>
+          <div class="yx-kw-search-row">
+            <input
+              type="text"
+              id="yx-ab-notes"
+              class="yx-kw-input"
+              placeholder="Hypothesis (e.g. Shorter 52-char curiosity title improves Browse CTR)"
+            />
+            <button type="submit" class="yx-btn-primary">Start Experiment</button>
+          </div>
+          ${ab.error ? `<p class="yx-field-error" role="alert">${sanitizeText(ab.error)}</p>` : ''}
+        </form>
+      </section>
+
+      <section class="yx-view-stack" aria-label="Logged A/B Experiments" style="gap:12px">
+        ${cardsHtml}
+      </section>
+    </div>
+  `;
 }
 
 /**

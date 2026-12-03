@@ -165,6 +165,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    if (message?.type === 'YOULYX_FEED_SCORES') {
+      const items = Array.isArray(message.payload?.items) ? message.payload.items.slice(0, 60) : [];
+      const result = await postLocalServer('/api/ext/feed-scores', { items });
+      sendResponse(result);
+      return;
+    }
+
     if (message?.type === 'YOULYX_TRACK_COMPETITOR') {
       const handleOrUrl = String(message.payload?.handleOrUrl || '').trim();
       const result = await postLocalServer('/api/ext/track-competitor', { handleOrUrl });

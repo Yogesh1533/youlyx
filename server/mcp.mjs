@@ -20,7 +20,8 @@ import {
   getStudioMetricsMap,
   listStudioCsvVideos,
   listDiscoveredOutliers,
-  listKeywordRankHistory
+  listKeywordRankHistory,
+  listAbExperiments
 } from './db.mjs';
 import { fetchYouTubeSuggestions } from './youtube-live.mjs';
 import { expandKeywordsZeroQuota } from './keywords-intel.mjs';
@@ -459,7 +460,8 @@ export async function callMcpTool(name, args = {}) {
       formatSplit: cached?.formatSplit || [],
       launchRanking: computeLaunchRanking(baseVideos),
       growthQuadrants: analyzeGrowthQuadrants(baseVideos),
-      bestPublishTimes: computeBestPublishTimes(baseVideos)
+      bestPublishTimes: computeBestPublishTimes(baseVideos),
+      abExperiments: listAbExperiments(channelId, 15)
     });
   }
 

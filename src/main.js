@@ -33,6 +33,10 @@ import {
   expandKeywordsZeroQuotaLive,
   fetchKeywordRanks,
   checkKeywordRankLive,
+  fetchAbExperiments,
+  createAbExperimentLive,
+  updateAbExperimentLive,
+  deleteAbExperimentLive,
   selectActiveChannel,
   updateChannelFormatProfile,
   fetchTodayDashboard,
@@ -962,8 +966,19 @@ async function loadDataForRoute(routeId, { force = false } = {}) {
     RemainingState.history.persistentMeta = Array.isArray(hist.metadataChanges) ? hist.metadataChanges : [];
     RemainingState.history.packagingDiffs = Array.isArray(hist.packagingChanges) ? hist.packagingChanges : [];
     if (AppState.currentRouteId === 'change-history') renderCanvas();
+  } else if (routeId === 'ab-tests') {
+    const [, abRes] = await Promise.all([
+      hydrateRemainingFromLive({ force }),
+      fetchAbExperiments()
+    ]);
+    if (abRes?.ok) {
+      RemainingState.abTests.items = Array.isArray(abRes.experiments) ? abRes.experiments : [];
+      RemainingState.abTests.writeModeEnabled = Boolean(abRes.writeModeEnabled);
+      RemainingState.abTests.error = '';
+    }
+    if (AppState.currentRouteId === 'ab-tests') renderCanvas();
   } else if (
-    ['scripts', 'studio', 'ab-tests', 'bookmarks'].includes(routeId)
+    ['scripts', 'studio', 'bookmarks'].includes(routeId)
   ) {
     await hydrateRemainingFromLive({ force });
     if (AppState.currentRouteId === routeId) renderCanvas();
@@ -1492,6 +1507,46 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === 'yx-ab-create-form') {
+      e.preventDefault();
+      const videoEl = document.getElementById('yx-ab-video');
+      const videoId = String(videoEl?.value || '').trim();
+      const videoTitle =
+        videoEl?.tagName === 'SELECT'
+          ? String(videoEl.options?.[videoEl.selectedIndex]?.getAttribute('data-title') || videoEl.options?.[videoEl.selectedIndex]?.text || '').trim()
+          : videoId;
+      const testType = document.getElementById('yx-ab-type')?.value || 'title-split';
+      const variantALabel = document.getElementById('yx-ab-var-a')?.value?.trim() || '';
+      const variantBLabel = document.getElementById('yx-ab-var-b')?.value?.trim() || '';
+      const variantCLabel = document.getElementById('yx-ab-var-c')?.value?.trim() || '';
+      const notes = document.getElementById('yx-ab-notes')?.value?.trim() || '';
+
+      if (!videoId || !variantALabel || !variantBLabel) {
+        RemainingState.abTests.error = 'Select a video and enter Variant A and Variant B labels.';
+        renderCanvas();
+        return;
+      }
+
+      const res = await createAbExperimentLive({
+        videoId,
+        videoTitle,
+        testType,
+        variantALabel,
+        variantBLabel,
+        variantCLabel,
+        notes
+      });
+      if (res.ok) {
+        RemainingState.abTests.items = Array.isArray(res.experiments) ? res.experiments : [];
+        RemainingState.abTests.error = '';
+        showToast('A/B experiment created');
+      } else {
+        RemainingState.abTests.error = res.error || 'Could not create experiment.';
+      }
+      renderCanvas();
+      return;
+    }
+
     if (e.target.id === 'yx-scripts-form') {
       e.preventDefault();
       if (!ProviderState.providers?.llm?.configured) {
@@ -2002,6 +2057,87 @@ function bindEvents() {
 
     if (action === 'ab-filter' && payload) {
       RemainingState.abTests.filter = payload;
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'ab-save-metrics' && payload) {
+      const id = Number(payload);
+      const readMetric = (field) => {
+        const el = document.querySelector(`[data-ab-input="${id}:${field}"]`);
+        return el ? Number(el.value || 0) : undefined;
+      };
+      const res = await updateAbExperimentLive({
+        id,
+        aCtr: readMetric('aCtr'),
+        bCtr: readMetric('bCtr'),
+        cCtr: readMetric('cCtr'),
+        aVph: readMetric('aVph'),
+        bVph: readMetric('bVph'),
+        cVph: readMetric('cVph')
+      });
+      if (res.ok) {
+        RemainingState.abTests.items = Array.isArray(res.experiments) ? res.experiments : [];
+        showToast('A/B metrics saved');
+      } else {
+        showToast(res.error || 'Could not update metrics');
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'ab-swap-variant' && payload) {
+      const [idStr, nextVariant] = payload.split(':');
+      const id = Number(idStr);
+      const res = await updateAbExperimentLive({
+        id,
+        activeVariant: nextVariant,
+        pushLiveTitle: Boolean(RemainingState.abTests.writeModeEnabled)
+      });
+      if (res.ok) {
+        RemainingState.abTests.items = Array.isArray(res.experiments) ? res.experiments : [];
+        showToast(
+          res.pushedTitle
+            ? `Swapped active to Variant ${nextVariant} & pushed title live`
+            : `Swapped active to Variant ${nextVariant}`
+        );
+      } else {
+        showToast(res.error || 'Could not swap active variant');
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'ab-declare-winner' && payload) {
+      const [idStr, winnerKey] = payload.split(':');
+      const id = Number(idStr);
+      const res = await updateAbExperimentLive({
+        id,
+        winner: winnerKey,
+        activeVariant: winnerKey,
+        status: 'completed',
+        pushLiveTitle: Boolean(RemainingState.abTests.writeModeEnabled)
+      });
+      if (res.ok) {
+        RemainingState.abTests.items = Array.isArray(res.experiments) ? res.experiments : [];
+        showToast(
+          res.pushedTitle
+            ? `Variant ${winnerKey} declared winner & applied live`
+            : `Variant ${winnerKey} declared winner`
+        );
+      } else {
+        showToast(res.error || 'Could not complete experiment');
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (action === 'ab-delete' && payload) {
+      const res = await deleteAbExperimentLive(Number(payload));
+      if (res.ok) {
+        RemainingState.abTests.items = Array.isArray(res.experiments) ? res.experiments : [];
+        showToast('Experiment deleted');
+      }
       renderCanvas();
       return;
     }

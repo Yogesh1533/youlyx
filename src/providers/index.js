@@ -505,3 +505,55 @@ export async function askAiCoach(prompt, mode = 'fast', extraContext = {}) {
   };
   return callLlmTask({ task: 'coach', prompt, context });
 }
+
+export async function fetchAbExperiments() {
+  try {
+    const res = await fetch('/api/ab-tests');
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && Boolean(data.ok), ...data };
+  } catch {
+    return { ok: false, experiments: [], writeModeEnabled: false };
+  }
+}
+
+export async function createAbExperimentLive(payload = {}) {
+  try {
+    const res = await fetch('/api/ab-tests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && Boolean(data.ok), ...data };
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function updateAbExperimentLive(payload = {}) {
+  try {
+    const res = await fetch('/api/ab-tests/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && Boolean(data.ok), ...data };
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}
+
+export async function deleteAbExperimentLive(id) {
+  try {
+    const res = await fetch('/api/ab-tests/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: Number(id) })
+    });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok && Boolean(data.ok), ...data };
+  } catch {
+    return { ok: false, error: 'Local server not reachable.' };
+  }
+}

@@ -354,6 +354,29 @@ db.exec(`
     video_title TEXT NOT NULL DEFAULT '',
     checked_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS ab_experiments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL,
+    video_id TEXT NOT NULL,
+    video_title TEXT NOT NULL DEFAULT '',
+    test_type TEXT NOT NULL DEFAULT 'title-split',
+    status TEXT NOT NULL DEFAULT 'running',
+    variant_a_label TEXT NOT NULL DEFAULT '',
+    variant_b_label TEXT NOT NULL DEFAULT '',
+    variant_c_label TEXT NOT NULL DEFAULT '',
+    active_variant TEXT NOT NULL DEFAULT 'A',
+    a_ctr REAL NOT NULL DEFAULT 0,
+    b_ctr REAL NOT NULL DEFAULT 0,
+    c_ctr REAL NOT NULL DEFAULT 0,
+    a_vph INTEGER NOT NULL DEFAULT 0,
+    b_vph INTEGER NOT NULL DEFAULT 0,
+    c_vph INTEGER NOT NULL DEFAULT 0,
+    winner TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 export function currentUtcDay() {
@@ -2236,4 +2259,180 @@ export function listKeywordRankHistory(channelId, limit = 50) {
     });
   }
   return latest;
+}
+
+// 22. REAL A/B PACKAGING EXPERIMENTS (Time-Split Title/Thumb & Studio 3-Way Test & Compare)
+export function computeAbLiftSummary(exp) {
+  const variants = [
+    { key: 'A', label: exp.variantALabel, ctr: Number(exp.aCtr || 0), vph: Number(exp.aVph || 0) },
+    { key: 'B', label: exp.variantBLabel, ctr: Number(exp.bCtr || 0), vph: Number(exp.bVph || 0) },
+    ...(exp.variantCLabel
+      ? [{ key: 'C', label: exp.variantCLabel, ctr: Number(exp.cCtr || 0), vph: Number(exp.cVph || 0) }]
+      : [])
+  ];
+
+  const hasCtr = variants.filter((v) => v.ctr > 0).length >= 2;
+  const hasVph = variants.filter((v) => v.vph > 0).length >= 2;
+
+  if (!hasCtr && !hasVph) {
+    return { leader: '', liftPct: 0, basis: 'pending', summary: 'Log CTR or VPH for at least 2 variants to calculate lift.' };
+  }
+
+  const metricKey = hasCtr ? 'ctr' : 'vph';
+  const sorted = [...variants].sort((x, y) => y[metricKey] - x[metricKey]);
+  const top = sorted[0];
+  const second = sorted[1];
+  const liftPct =
+    second[metricKey] > 0
+      ? Number((((top[metricKey] - second[metricKey]) / second[metricKey]) * 100).toFixed(1))
+      : 0;
+
+  return {
+    leader: top.key,
+    liftPct,
+    basis: metricKey,
+    summary:
+      liftPct > 0
+        ? `Variant ${top.key} leads by +${liftPct}% on ${metricKey.toUpperCase()} (${top[metricKey]} vs ${second[metricKey]}).`
+        : `Variant ${top.key} and Variant ${second.key} are tied on ${metricKey.toUpperCase()}.`
+  };
+}
+
+function formatAbExperimentRow(r) {
+  if (!r) return null;
+  const base = {
+    id: r.id,
+    channelId: r.channel_id,
+    videoId: r.video_id,
+    videoTitle: r.video_title,
+    testType: r.test_type,
+    status: r.status,
+    variantALabel: r.variant_a_label,
+    variantBLabel: r.variant_b_label,
+    variantCLabel: r.variant_c_label,
+    activeVariant: r.active_variant,
+    aCtr: Number(r.a_ctr || 0),
+    bCtr: Number(r.b_ctr || 0),
+    cCtr: Number(r.c_ctr || 0),
+    aVph: Number(r.a_vph || 0),
+    bVph: Number(r.b_vph || 0),
+    cVph: Number(r.c_vph || 0),
+    winner: r.winner || '',
+    notes: r.notes || '',
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  };
+  return { ...base, lift: computeAbLiftSummary(base) };
+}
+
+export function createAbExperiment(
+  channelId,
+  {
+    videoId,
+    videoTitle = '',
+    testType = 'title-split',
+    variantALabel = '',
+    variantBLabel = '',
+    variantCLabel = '',
+    notes = ''
+  } = {}
+) {
+  const scopeId = String(channelId || '__ab__');
+  if (!videoId || !variantALabel || !variantBLabel) return null;
+  const nowIso = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO ab_experiments (
+         channel_id, video_id, video_title, test_type, status,
+         variant_a_label, variant_b_label, variant_c_label, active_variant,
+         notes, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, 'A', ?, ?, ?)`
+    )
+    .run(
+      scopeId,
+      String(videoId).trim(),
+      String(videoTitle || '').trim(),
+      ['title-split', 'studio-3way', 'thumbnail-split'].includes(testType) ? testType : 'title-split',
+      String(variantALabel).trim().slice(0, 140),
+      String(variantBLabel).trim().slice(0, 140),
+      String(variantCLabel || '').trim().slice(0, 140),
+      String(notes || '').trim().slice(0, 300),
+      nowIso,
+      nowIso
+    );
+  return getAbExperiment(scopeId, Number(info.lastInsertRowid));
+}
+
+export function getAbExperiment(channelId, id) {
+  const scopeId = String(channelId || '__ab__');
+  const row = db
+    .prepare('SELECT * FROM ab_experiments WHERE channel_id = ? AND id = ?')
+    .get(scopeId, Number(id));
+  return formatAbExperimentRow(row);
+}
+
+export function listAbExperiments(channelId, limit = 40) {
+  const scopeId = String(channelId || '__ab__');
+  let rows = db
+    .prepare('SELECT * FROM ab_experiments WHERE channel_id = ? ORDER BY id DESC LIMIT ?')
+    .all(scopeId, Math.max(1, Math.min(100, Number(limit) || 40)));
+  if (rows.length === 0 && scopeId !== '__ab__') {
+    rows = db
+      .prepare("SELECT * FROM ab_experiments WHERE channel_id = '__ab__' ORDER BY id DESC LIMIT ?")
+      .all(Math.max(1, Math.min(100, Number(limit) || 40)));
+  }
+  return rows.map(formatAbExperimentRow);
+}
+
+export function updateAbExperiment(channelId, id, patch = {}) {
+  const scopeId = String(channelId || '__ab__');
+  const existing = getAbExperiment(scopeId, id);
+  if (!existing) return null;
+
+  const nextStatus = ['running', 'completed', 'archived'].includes(patch.status)
+    ? patch.status
+    : existing.status;
+  const nextActive = ['A', 'B', 'C'].includes(patch.activeVariant)
+    ? patch.activeVariant
+    : existing.activeVariant;
+  const nextWinner = ['A', 'B', 'C', ''].includes(patch.winner)
+    ? patch.winner
+    : existing.winner;
+
+  const numOr = (val, fallback) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+
+  db.prepare(
+    `UPDATE ab_experiments
+     SET status = ?, active_variant = ?, winner = ?,
+         a_ctr = ?, b_ctr = ?, c_ctr = ?,
+         a_vph = ?, b_vph = ?, c_vph = ?,
+         notes = ?, updated_at = ?
+     WHERE channel_id = ? AND id = ?`
+  ).run(
+    nextStatus,
+    nextActive,
+    nextWinner,
+    numOr(patch.aCtr, existing.aCtr),
+    numOr(patch.bCtr, existing.bCtr),
+    numOr(patch.cCtr, existing.cCtr),
+    Math.round(numOr(patch.aVph, existing.aVph)),
+    Math.round(numOr(patch.bVph, existing.bVph)),
+    Math.round(numOr(patch.cVph, existing.cVph)),
+    typeof patch.notes === 'string' ? patch.notes.trim().slice(0, 300) : existing.notes,
+    new Date().toISOString(),
+    scopeId,
+    Number(id)
+  );
+  return getAbExperiment(scopeId, id);
+}
+
+export function deleteAbExperiment(channelId, id) {
+  const scopeId = String(channelId || '__ab__');
+  const res = db
+    .prepare('DELETE FROM ab_experiments WHERE channel_id = ? AND id = ?')
+    .run(scopeId, Number(id));
+  return Number(res.changes || 0) > 0;
 }
